@@ -927,7 +927,7 @@ async fn run_hub(
     mut cmd_rx: mpsc::Receiver<HostCommand>,
     upnp_lease: Option<UpnpLease>,
 ) {
-    let mut recv_buf = vec![0u8; 2048];
+    let mut recv_buf = vec![0u8; 32768];
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

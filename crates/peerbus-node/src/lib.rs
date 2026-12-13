@@ -446,4 +446,35 @@ mod tests {
         guest_b.disconnect().await;
         host.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn large_lobby_directory_over_4kb_succeeds() {
+        let host_id = PeerIdentity::generate("BigRoomHost");
+        let mut cfg = test_host_config(None);
+        cfg.max_players = 32;
+        let (host_tun, _host_nic) = loopback_nic(128);
+        let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
+        let ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+
+        let mut guests = Vec::new();
+        let mut nics = Vec::new();
+        for i in 0..24 {
+            let pid = PeerIdentity::generate(format!("PlayerWithLongName_{i:02}"));
+            let (tun, nic) = loopback_nic(16);
+            let g = GuestNode::connect(pid, GuestConfig::from_invite(ticket.clone(), None), tun)
+                .await
+                .unwrap();
+            guests.push(g);
+            nics.push(nic);
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(guests[0].peers().len(), 25);
+        assert_eq!(guests[23].peers().len(), 25);
+
+        for g in guests {
+            g.disconnect().await;
+        }
+        host.shutdown().await;
+    }
 }

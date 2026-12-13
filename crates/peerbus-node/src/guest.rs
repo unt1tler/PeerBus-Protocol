@@ -150,7 +150,7 @@ impl GuestNode {
             signature: identity.sign(&hello_signable).to_vec(),
         };
 
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; 32768];
         let mut challenge_opt: Option<(HandshakeChallengePayload, SocketAddr)> = None;
 
         'attempts: for _ in 0..HANDSHAKE_ATTEMPTS {
@@ -335,7 +335,7 @@ async fn run_guest(
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let subnet_net = Ipv4Addr::new(DEFAULT_SUBNET_PREFIX[0], DEFAULT_SUBNET_PREFIX[1], 0, 0);
-    let mut recv_buf = vec![0u8; 2048];
+    let mut recv_buf = vec![0u8; 32768];
     let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_host_rx = tokio::time::Instant::now();
