@@ -196,6 +196,7 @@ impl GuestNode {
 
         let init_signable = HandshakeInitPayload::signable_bytes(
             &identity.peer_id,
+            &identity.display_name,
             &ed_pub,
             &guest_eph.public,
             &challenge.challenge_nonce,

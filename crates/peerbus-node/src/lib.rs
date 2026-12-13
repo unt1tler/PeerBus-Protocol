@@ -399,6 +399,7 @@ mod tests {
 
         let init_signable = crate::wire::HandshakeInitPayload::signable_bytes(
             &raw_peer.peer_id,
+            "RawPeer",
             &ed_pub,
             &raw_eph.public,
             &ch.challenge_nonce,

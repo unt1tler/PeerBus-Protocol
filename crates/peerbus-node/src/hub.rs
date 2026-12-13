@@ -298,11 +298,22 @@ impl HostHub {
         let sock = Arc::new(UdpSocket::bind(config.bind_addr).await?);
         let local_addr = sock.local_addr()?;
 
-        let local_addrs = if local_addr.ip().is_unspecified() {
+        let mut local_addrs = if local_addr.ip().is_unspecified() {
             detect_local_endpoints(local_addr.port())
         } else {
             vec![local_addr]
         };
+        if local_addr.ip().is_unspecified() {
+            local_addrs.retain(|addr| addr.is_ipv4() == local_addr.is_ipv4());
+            if local_addrs.is_empty() {
+                let fallback = if local_addr.is_ipv4() {
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, local_addr.port()))
+                } else {
+                    SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local_addr.port()))
+                };
+                local_addrs.push(fallback);
+            }
+        }
 
         let mut upnp_lease = None;
         let mut upnp_addr = None;
@@ -577,6 +588,7 @@ impl HubState {
         };
         let signable = HandshakeInitPayload::signable_bytes(
             &init.peer_id,
+            &init.display_name,
             &init.ed25519_pub,
             &init.x25519_pub,
             &init.challenge_nonce,

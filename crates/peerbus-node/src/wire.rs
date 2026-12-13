@@ -83,15 +83,18 @@ pub struct HandshakeInitPayload {
 impl HandshakeInitPayload {
     pub fn signable_bytes(
         peer_id: &PeerId,
+        display_name: &str,
         ed25519_pub: &[u8; 32],
         x25519_pub: &[u8; 32],
         challenge_nonce: &[u8; 16],
         cookie: &[u8; 32],
         password_proof: Option<&[u8; 32]>,
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(192);
+        let mut out = Vec::with_capacity(224);
         out.extend_from_slice(b"PB01-INIT:");
         out.extend_from_slice(peer_id.as_str().as_bytes());
+        out.push(0);
+        out.extend_from_slice(display_name.as_bytes());
         out.push(0);
         out.extend_from_slice(ed25519_pub);
         out.extend_from_slice(x25519_pub);
