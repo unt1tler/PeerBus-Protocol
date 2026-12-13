@@ -182,7 +182,7 @@ impl GuestNode {
             }
         }
 
-        let (challenge, host_addr) = challenge_opt.ok_or(NodeError::Timeout)?;
+        let (challenge, mut host_addr) = challenge_opt.ok_or(NodeError::Timeout)?;
 
         let password_proof = config
             .password
@@ -230,18 +230,17 @@ impl GuestNode {
                 else {
                     break;
                 };
-                if from != host_addr {
-                    continue;
-                }
                 let Ok(hdr) = FrameHeader::decode(&buf[..len]) else {
                     continue;
                 };
                 match hdr.kind {
                     FrameKind::HandshakeReject => {
-                        if let Ok(rej) =
-                            serde_json::from_slice::<HandshakeRejectPayload>(&buf[HEADER_LEN..len])
-                        {
-                            return Err(NodeError::HandshakeRejected(rej.reason));
+                        if from == host_addr {
+                            if let Ok(rej) =
+                                serde_json::from_slice::<HandshakeRejectPayload>(&buf[HEADER_LEN..len])
+                            {
+                                return Err(NodeError::HandshakeRejected(rej.reason));
+                            }
                         }
                     }
                     FrameKind::HandshakeAck => {
@@ -251,6 +250,7 @@ impl GuestNode {
                             &buf[HEADER_LEN..len],
                         ) {
                             if let Ok(ack) = serde_json::from_slice::<HandshakeAckPayload>(&plain) {
+                                host_addr = from;
                                 ack_opt = Some(ack);
                                 break;
                             }

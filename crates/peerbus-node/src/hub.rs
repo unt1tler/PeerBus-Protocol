@@ -328,7 +328,7 @@ impl HostHub {
             }
         }
 
-        let stun_addr = if config.enable_stun {
+        let stun_addr = if config.enable_stun && local_addr.is_ipv4() {
             discover_public_addr_via_stun(&sock, Duration::from_millis(900)).await
         } else {
             None

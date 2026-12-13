@@ -160,8 +160,9 @@ impl WintunNic {
                 if bytes.len() < 20 || (bytes[0] >> 4) != 4 {
                     continue;
                 }
-                if to_node_tx.blocking_send(bytes.to_vec()).is_err() {
-                    break;
+                match to_node_tx.try_send(bytes.to_vec()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             })
             .map_err(|e| NodeError::Adapter(format!("failed to spawn rx thread: {e}")))?;
