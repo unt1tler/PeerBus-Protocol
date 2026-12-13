@@ -45,8 +45,12 @@ pub struct GameDescriptor {
 #[serde(rename_all = "camelCase")]
 pub struct LobbyInfo {
     pub lobby_id: String,
+    #[serde(default)]
     pub name: String,
-    pub game: GameDescriptor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<GameDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub host_peer_id: PeerId,
     pub host_name: String,
     pub visibility: LobbyVisibility,
@@ -78,22 +82,33 @@ impl LobbyFilter {
             return false;
         }
         if self.only_installed {
-            let app_match = lobby
-                .game
+            let Some(ref game) = lobby.game else {
+                return false;
+            };
+            let app_match = game
                 .app_id
                 .is_some_and(|id| self.installed_app_ids.contains(&id));
             let title_match = self
                 .installed_titles
                 .iter()
-                .any(|t| t.eq_ignore_ascii_case(lobby.game.title.trim()));
+                .any(|t| t.eq_ignore_ascii_case(game.title.trim()));
             if !app_match && !title_match {
                 return false;
             }
         }
         let q = self.search_query.trim().to_ascii_lowercase();
         if !q.is_empty() {
+            let game_hit = lobby
+                .game
+                .as_ref()
+                .is_some_and(|g| g.title.to_ascii_lowercase().contains(&q));
+            let tag_hit = lobby
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&q));
             let hit = lobby.name.to_ascii_lowercase().contains(&q)
-                || lobby.game.title.to_ascii_lowercase().contains(&q)
+                || game_hit
+                || tag_hit
                 || lobby.host_name.to_ascii_lowercase().contains(&q)
                 || lobby.lobby_id.to_ascii_lowercase().contains(&q);
             if !hit {
@@ -385,12 +400,13 @@ mod tests {
         let public_pbz = LobbyInfo {
             lobby_id: "pb-1".to_owned(),
             name: "Co-op Run".to_owned(),
-            game: GameDescriptor {
+            game: Some(GameDescriptor {
                 app_id: Some(4115450),
                 title: "Phantom Blade Zero".to_owned(),
                 version_tag: "1.0".to_owned(),
                 mode_tag: "Goldberg".to_owned(),
-            },
+            }),
+            tags: vec![],
             host_peer_id: PeerId("pb_111111111111111111111111".to_owned()),
             host_name: "Host".to_owned(),
             visibility: LobbyVisibility::Public,
@@ -405,6 +421,23 @@ mod tests {
         let mut private_pbz = public_pbz.clone();
         private_pbz.visibility = LobbyVisibility::Private;
 
+        let general_room = LobbyInfo {
+            lobby_id: "pb-2".to_owned(),
+            name: String::new(),
+            game: None,
+            tags: vec!["general".to_owned()],
+            host_peer_id: PeerId("pb_111111111111111111111111".to_owned()),
+            host_name: "Host".to_owned(),
+            visibility: LobbyVisibility::Public,
+            has_password: false,
+            locked: false,
+            whitelist_only: false,
+            max_players: 8,
+            player_count: 1,
+            host_virtual_ip: Ipv4Addr::new(100, 88, 0, 1),
+            created_at: 2,
+        };
+
         let filter = LobbyFilter {
             installed_app_ids: vec![4115450],
             installed_titles: vec![],
@@ -413,6 +446,10 @@ mod tests {
         };
         assert!(filter.matches(&public_pbz));
         assert!(!filter.matches(&private_pbz));
+        assert!(!filter.matches(&general_room));
+
+        let general_filter = LobbyFilter::default();
+        assert!(general_filter.matches(&general_room));
 
         let other_filter = LobbyFilter {
             installed_app_ids: vec![2406770],
