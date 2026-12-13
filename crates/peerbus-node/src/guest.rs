@@ -46,10 +46,17 @@ pub struct GuestConfig {
 
 impl GuestConfig {
     pub fn from_invite(ticket: InviteTicket, password: Option<String>) -> Self {
+        let ipv6_only = !ticket.endpoints.iter().any(|e| e.is_ipv4())
+            && ticket.endpoints.iter().any(|e| e.is_ipv6());
+        let bind_addr = if ipv6_only {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
         Self {
             ticket,
             password,
-            bind_addr: "0.0.0.0:0".parse().unwrap(),
+            bind_addr,
         }
     }
 }
@@ -317,7 +324,7 @@ fn verify_challenge(ch: &HandshakeChallengePayload, ticket: &InviteTicket) -> bo
 #[allow(clippy::too_many_arguments)]
 async fn run_guest(
     sock: Arc<UdpSocket>,
-    host_addr: SocketAddr,
+    mut host_addr: SocketAddr,
     slot: u16,
     assigned_ip: Ipv4Addr,
     mut keys: SessionKeys,
@@ -335,13 +342,11 @@ async fn run_guest(
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
+                let _ = send_guest_encrypted(&sock, host_addr, slot, &mut keys, FrameKind::Disconnect, &[]).await;
                 break;
             }
             udp_res = sock.recv_from(&mut recv_buf) => {
                 let Ok((len, from)) = udp_res else { continue };
-                if from != host_addr {
-                    continue;
-                }
                 let Ok(header) = FrameHeader::decode(&recv_buf[..len]) else {
                     continue;
                 };
@@ -351,6 +356,9 @@ async fn run_guest(
                 let Ok(plaintext) = keys.open(header.seq, &recv_buf[..HEADER_LEN], &recv_buf[HEADER_LEN..len]) else {
                     continue;
                 };
+                if host_addr != from {
+                    host_addr = from;
+                }
                 last_host_rx = tokio::time::Instant::now();
 
                 match header.kind {

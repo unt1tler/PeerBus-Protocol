@@ -13,8 +13,8 @@ use peerbus_proto::{
     crypto::{EphemeralKeypair, SessionKeys},
     identity::{verify_peer_signature, PeerId, PeerIdentity},
     lobby::{
-        AccessControl, ConnectedPeerInfo, GameDescriptor, LobbyInfo, LobbyVisibility, NatPathKind,
-        SubnetAllocator, DEFAULT_SUBNET_MASK, DEFAULT_SUBNET_PREFIX,
+        AccessControl, BlockEntry, ConnectedPeerInfo, GameDescriptor, LobbyInfo, LobbyVisibility,
+        NatPathKind, SubnetAllocator, DEFAULT_SUBNET_MASK, DEFAULT_SUBNET_PREFIX,
     },
     packet::{
         is_lan_broadcast_or_multicast, parse_ipv4_endpoints, FrameHeader, FrameKind, HEADER_LEN,
@@ -81,6 +81,8 @@ enum HostCommand {
     SetWhitelistOnly(bool, oneshot::Sender<()>),
     AddWhitelist(PeerId, oneshot::Sender<()>),
     RemoveWhitelist(PeerId, oneshot::Sender<()>),
+    Whitelist(oneshot::Sender<Vec<PeerId>>),
+    Blocklist(oneshot::Sender<Vec<BlockEntry>>),
     KickPeer(PeerId, String, oneshot::Sender<bool>),
     BlockPeer(PeerId, String, oneshot::Sender<bool>),
     UnblockPeer(PeerId, oneshot::Sender<bool>),
@@ -225,6 +227,24 @@ impl HostHandle {
         rx.await.map_err(|_| NodeError::TunnelClosed)
     }
 
+    pub async fn whitelist(&self) -> NodeResult<Vec<PeerId>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::Whitelist(tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn blocklist(&self) -> NodeResult<Vec<BlockEntry>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::Blocklist(tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
     pub async fn kick_peer(&self, peer_id: PeerId, reason: impl Into<String>) -> NodeResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -340,6 +360,7 @@ impl HostHub {
             slot_by_ip: HashMap::new(),
             slot_by_addr: HashMap::new(),
             pending_challenges: HashMap::new(),
+            recent_acks: HashMap::new(),
         };
 
         let task = tokio::spawn(run_hub(state, cmd_rx, upnp_lease));
@@ -371,6 +392,7 @@ struct HubState {
     slot_by_ip: HashMap<Ipv4Addr, u16>,
     slot_by_addr: HashMap<SocketAddr, u16>,
     pending_challenges: HashMap<[u8; 32], PendingChallenge>,
+    recent_acks: HashMap<[u8; 32], (Vec<u8>, Instant)>,
 }
 
 impl HubState {
@@ -468,7 +490,8 @@ impl HubState {
             | FrameKind::BroadcastIp
             | FrameKind::Keepalive
             | FrameKind::Ping
-            | FrameKind::Pong => {
+            | FrameKind::Pong
+            | FrameKind::Disconnect => {
                 self.handle_encrypted_frame(header, &packet[..HEADER_LEN], payload, remote_addr)
                     .await;
             }
@@ -480,6 +503,9 @@ impl HubState {
         let Ok(hello) = serde_json::from_slice::<HandshakeHelloPayload>(payload) else {
             return;
         };
+        if hello.peer_id == self.identity.peer_id {
+            return;
+        }
         let Ok(sig): Result<[u8; 64], _> = hello.signature.try_into() else {
             return;
         };
@@ -562,6 +588,11 @@ impl HubState {
         }
 
         let Some(pending) = self.pending_challenges.remove(&init.cookie) else {
+            if let Some((cached_ack, created)) = self.recent_acks.get(&init.cookie) {
+                if created.elapsed() < CHALLENGE_TTL {
+                    let _ = self.sock.send_to(cached_ack, remote_addr).await;
+                }
+            }
             return;
         };
         if pending.created_at.elapsed() > CHALLENGE_TTL
@@ -653,7 +684,19 @@ impl HubState {
         };
         if let Ok(bytes) = serde_json::to_vec(&ack) {
             if let Some(session) = self.peers_by_slot.get_mut(&slot) {
-                let _ = send_encrypted(&self.sock, session, FrameKind::HandshakeAck, &bytes).await;
+                if let Ok(wire_pkt) = build_encrypted_packet(session, FrameKind::HandshakeAck, &bytes)
+                {
+                    let _ = self.sock.send_to(&wire_pkt, session.remote_addr).await;
+                    if self.recent_acks.len() >= MAX_PENDING_CHALLENGES {
+                        let now = Instant::now();
+                        self.recent_acks
+                            .retain(|_, (_, ts)| now.duration_since(*ts) < CHALLENGE_TTL);
+                    }
+                    if self.recent_acks.len() < MAX_PENDING_CHALLENGES {
+                        self.recent_acks
+                            .insert(init.cookie, (wire_pkt, Instant::now()));
+                    }
+                }
             }
         }
         self.broadcast_directory_except(Some(slot)).await;
@@ -680,8 +723,12 @@ impl HubState {
         session.last_seen = Instant::now();
         session.rx_bytes = session.rx_bytes.saturating_add(plaintext.len() as u64);
         let src_vip = session.virtual_ip;
+        let peer_id = session.peer_id.clone();
 
         match header.kind {
+            FrameKind::Disconnect => {
+                self.disconnect_peer(&peer_id, None).await;
+            }
             FrameKind::Keepalive => {}
             FrameKind::Ping => {
                 if let Ok(ping) = serde_json::from_slice::<PingPayload>(&plaintext) {
@@ -836,6 +883,8 @@ impl HubState {
         let now = Instant::now();
         self.pending_challenges
             .retain(|_, ch| now.duration_since(ch.created_at) < CHALLENGE_TTL);
+        self.recent_acks
+            .retain(|_, (_, ts)| now.duration_since(*ts) < CHALLENGE_TTL);
 
         let stale: Vec<PeerId> = self
             .peers_by_slot
@@ -920,6 +969,12 @@ async fn run_hub(
                         state.ensure_acl().remove_from_whitelist(&peer_id);
                         let _ = reply.send(());
                     }
+                    HostCommand::Whitelist(reply) => {
+                        let _ = reply.send(state.ensure_acl().whitelist());
+                    }
+                    HostCommand::Blocklist(reply) => {
+                        let _ = reply.send(state.ensure_acl().blocklist());
+                    }
                     HostCommand::KickPeer(peer_id, reason, reply) => {
                         let kicked = state.disconnect_peer(&peer_id, Some(&reason)).await;
                         let _ = reply.send(kicked);
@@ -987,6 +1042,16 @@ async fn send_encrypted(
     kind: FrameKind,
     plaintext: &[u8],
 ) -> NodeResult<()> {
+    let pkt = build_encrypted_packet(session, kind, plaintext)?;
+    sock.send_to(&pkt, session.remote_addr).await?;
+    Ok(())
+}
+
+fn build_encrypted_packet(
+    session: &mut ConnectedSession,
+    kind: FrameKind,
+    plaintext: &[u8],
+) -> NodeResult<Vec<u8>> {
     let seq = session.keys.next_tx_seq();
     let header = FrameHeader {
         kind,
@@ -1000,9 +1065,8 @@ async fn send_encrypted(
     let mut pkt = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     pkt.extend_from_slice(&hdr_bytes);
     pkt.extend_from_slice(&ciphertext);
-    sock.send_to(&pkt, session.remote_addr).await?;
     session.tx_bytes = session.tx_bytes.saturating_add(plaintext.len() as u64);
-    Ok(())
+    Ok(pkt)
 }
 
 fn unix_now() -> u64 {

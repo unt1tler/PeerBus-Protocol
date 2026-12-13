@@ -20,6 +20,7 @@ pub enum FrameKind {
     HandshakeHello = 10,
     HandshakeChallenge = 11,
     HandshakeReject = 12,
+    Disconnect = 13,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -39,6 +40,7 @@ impl TryFrom<u8> for FrameKind {
             10 => Ok(Self::HandshakeHello),
             11 => Ok(Self::HandshakeChallenge),
             12 => Ok(Self::HandshakeReject),
+            13 => Ok(Self::Disconnect),
             _ => Err(ProtoError::MalformedPacket("unknown frame kind")),
         }
     }
@@ -88,7 +90,12 @@ pub fn parse_ipv4_endpoints(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
         return None;
     }
     let version = packet[0] >> 4;
-    if version != 4 {
+    let ihl = (packet[0] & 0x0F) as usize;
+    if version != 4 || ihl < 5 || packet.len() < ihl * 4 {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    if total_len != 0 && total_len > packet.len() {
         return None;
     }
     let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
@@ -135,5 +142,36 @@ mod tests {
         assert!(is_lan_broadcast_or_multicast(Ipv4Addr::new(100, 88, 0, 255), net, mask));
         assert!(is_lan_broadcast_or_multicast(Ipv4Addr::new(224, 0, 0, 251), net, mask));
         assert!(!is_lan_broadcast_or_multicast(Ipv4Addr::new(100, 88, 0, 2), net, mask));
+    }
+
+    #[test]
+    fn ipv4_header_validation_edge_cases() {
+        assert!(parse_ipv4_endpoints(&[0x45; 19]).is_none());
+        let mut v6 = [0u8; 40];
+        v6[0] = 0x60;
+        assert!(parse_ipv4_endpoints(&v6).is_none());
+
+        let mut bad_ihl = [0u8; 20];
+        bad_ihl[0] = 0x43;
+        assert!(parse_ipv4_endpoints(&bad_ihl).is_none());
+
+        let mut opt_hdr_short = [0u8; 20];
+        opt_hdr_short[0] = 0x46;
+        assert!(parse_ipv4_endpoints(&opt_hdr_short).is_none());
+
+        let mut truncated_total_len = [0u8; 20];
+        truncated_total_len[0] = 0x45;
+        truncated_total_len[2..4].copy_from_slice(&40u16.to_be_bytes());
+        assert!(parse_ipv4_endpoints(&truncated_total_len).is_none());
+
+        let mut valid = [0u8; 24];
+        valid[0] = 0x46;
+        valid[2..4].copy_from_slice(&24u16.to_be_bytes());
+        valid[12..16].copy_from_slice(&[100, 88, 0, 2]);
+        valid[16..20].copy_from_slice(&[100, 88, 0, 1]);
+        assert_eq!(
+            parse_ipv4_endpoints(&valid),
+            Some((Ipv4Addr::new(100, 88, 0, 2), Ipv4Addr::new(100, 88, 0, 1)))
+        );
     }
 }
