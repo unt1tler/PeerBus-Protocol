@@ -4,6 +4,8 @@ pub mod hub;
 pub mod invite;
 pub mod nat;
 pub mod tun;
+#[cfg(windows)]
+pub mod wintun_nic;
 mod wire;
 
 pub use error::{NodeError, NodeResult};
@@ -12,6 +14,8 @@ pub use hub::{HostConfig, HostHandle, HostHub};
 pub use invite::{InviteTicket, INVITE_PREFIX};
 pub use nat::{NatReport, UpnpLease};
 pub use tun::{build_test_ipv4_udp_packet, loopback_nic, AppNicHandle, TunIO};
+#[cfg(windows)]
+pub use wintun_nic::{locate_wintun_dll, WintunNic, WintunNicConfig};
 
 #[cfg(test)]
 mod tests {

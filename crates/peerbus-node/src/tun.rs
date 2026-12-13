@@ -117,6 +117,43 @@ pub mod windows {
         }
         Ok(())
     }
+
+    pub fn allow_virtual_subnet_firewall(rule_name: &str, subnet_cidr: &str) -> NodeResult<()> {
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule_name}"),
+            ])
+            .output();
+
+        let output = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                "dir=in",
+                "action=allow",
+                "protocol=any",
+                &format!("remoteip={subnet_cidr}"),
+                "profile=any",
+                "enable=yes",
+            ])
+            .output()?;
+        if !output.status.success() {
+            let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(NodeError::Adapter(if msg.is_empty() {
+                format!("subnet firewall rule failed with {}", output.status)
+            } else {
+                msg
+            }));
+        }
+        Ok(())
+    }
 }
 
 pub fn build_test_ipv4_udp_packet(
