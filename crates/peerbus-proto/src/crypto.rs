@@ -105,6 +105,10 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
+    pub fn next_tx_seq(&self) -> u64 {
+        self.next_tx_seq
+    }
+
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> ProtoResult<(u64, Vec<u8>)> {
         let seq = self.next_tx_seq;
         self.next_tx_seq = self.next_tx_seq.wrapping_add(1);

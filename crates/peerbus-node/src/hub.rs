@@ -1,0 +1,1020 @@
+use crate::{
+    error::{NodeError, NodeResult},
+    invite::InviteTicket,
+    nat::{detect_local_endpoints, discover_public_addr_via_stun, NatReport, UpnpLease},
+    tun::TunIO,
+    wire::{
+        HandshakeAckPayload, HandshakeChallengePayload, HandshakeHelloPayload,
+        HandshakeInitPayload, HandshakeRejectPayload, KickedPayload, PeerDirectoryPayload,
+        PingPayload, PongPayload,
+    },
+};
+use peerbus_proto::{
+    crypto::{EphemeralKeypair, SessionKeys},
+    identity::{verify_peer_signature, PeerId, PeerIdentity},
+    lobby::{
+        AccessControl, ConnectedPeerInfo, GameDescriptor, LobbyInfo, LobbyVisibility, NatPathKind,
+        SubnetAllocator, DEFAULT_SUBNET_MASK, DEFAULT_SUBNET_PREFIX,
+    },
+    packet::{
+        is_lan_broadcast_or_multicast, parse_ipv4_endpoints, FrameHeader, FrameKind, HEADER_LEN,
+        VIRTUAL_MTU,
+    },
+    ProtoError,
+};
+use rand::RngCore;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+const MAX_PENDING_CHALLENGES: usize = 256;
+const CHALLENGE_TTL: Duration = Duration::from_secs(15);
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const TICK_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    pub lobby_id: String,
+    pub name: String,
+    pub game: Option<GameDescriptor>,
+    pub tags: Vec<String>,
+    pub visibility: LobbyVisibility,
+    pub password: Option<String>,
+    pub max_players: u16,
+    pub bind_addr: SocketAddr,
+    pub enable_stun: bool,
+    pub enable_upnp: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            lobby_id: format!("pb-{}", rand::random::<u32>()),
+            name: String::new(),
+            game: None,
+            tags: Vec::new(),
+            visibility: LobbyVisibility::Private,
+            password: None,
+            max_players: 8,
+            bind_addr: "0.0.0.0:0".parse().unwrap(),
+            enable_stun: true,
+            enable_upnp: true,
+        }
+    }
+}
+
+enum HostCommand {
+    LobbyInfo(oneshot::Sender<LobbyInfo>),
+    ConnectedPeers(oneshot::Sender<Vec<ConnectedPeerInfo>>),
+    SetPassword(Option<String>, oneshot::Sender<()>),
+    SetLocked(bool, oneshot::Sender<()>),
+    SetVisibility(LobbyVisibility, oneshot::Sender<()>),
+    SetWhitelistOnly(bool, oneshot::Sender<()>),
+    AddWhitelist(PeerId, oneshot::Sender<()>),
+    RemoveWhitelist(PeerId, oneshot::Sender<()>),
+    KickPeer(PeerId, String, oneshot::Sender<bool>),
+    BlockPeer(PeerId, String, oneshot::Sender<bool>),
+    UnblockPeer(PeerId, oneshot::Sender<bool>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+struct PendingChallenge {
+    keypair: EphemeralKeypair,
+    challenge_nonce: [u8; 16],
+    peer_id: PeerId,
+    created_at: Instant,
+}
+
+struct ConnectedSession {
+    peer_id: PeerId,
+    display_name: String,
+    slot: u16,
+    virtual_ip: Ipv4Addr,
+    remote_addr: SocketAddr,
+    keys: SessionKeys,
+    nat_path: NatPathKind,
+    ping_ms: Option<u32>,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    joined_at: u64,
+    last_seen: Instant,
+}
+
+pub struct HostHandle {
+    cmd_tx: mpsc::Sender<HostCommand>,
+    local_addr: SocketAddr,
+    nat_report: NatReport,
+    host_peer_id: PeerId,
+    host_ed25519_pub: [u8; 32],
+    lobby_id: String,
+    host_ip: Ipv4Addr,
+    task: Option<JoinHandle<()>>,
+}
+
+impl HostHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn virtual_ip(&self) -> Ipv4Addr {
+        self.host_ip
+    }
+
+    pub fn endpoints(&self) -> Vec<SocketAddr> {
+        let mut list = self.nat_report.collect_endpoints();
+        if list.is_empty() || !self.local_addr.ip().is_unspecified() {
+            if !self.local_addr.ip().is_unspecified() && !list.contains(&self.local_addr) {
+                list.push(self.local_addr);
+            }
+        }
+        list
+    }
+
+    pub async fn invite_ticket(&self) -> NodeResult<String> {
+        let info = self.lobby_info().await?;
+        let ticket = InviteTicket {
+            lobby_id: self.lobby_id.clone(),
+            lobby_name: info.name,
+            endpoints: self.endpoints(),
+            host_peer_id: self.host_peer_id.clone(),
+            host_ed25519_pub: self.host_ed25519_pub,
+            has_password: info.has_password,
+            game: info.game,
+        };
+        ticket.encode()
+    }
+
+    pub async fn lobby_info(&self) -> NodeResult<LobbyInfo> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::LobbyInfo(tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn connected_peers(&self) -> NodeResult<Vec<ConnectedPeerInfo>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::ConnectedPeers(tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn set_password(&self, password: Option<String>) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::SetPassword(password, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn set_locked(&self, locked: bool) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::SetLocked(locked, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn set_visibility(&self, visibility: LobbyVisibility) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::SetVisibility(visibility, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn set_whitelist_only(&self, enabled: bool) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::SetWhitelistOnly(enabled, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn add_whitelist(&self, peer_id: PeerId) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::AddWhitelist(peer_id, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn remove_whitelist(&self, peer_id: PeerId) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::RemoveWhitelist(peer_id, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn kick_peer(&self, peer_id: PeerId, reason: impl Into<String>) -> NodeResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::KickPeer(peer_id, reason.into(), tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn block_peer(
+        &self,
+        peer_id: PeerId,
+        reason: impl Into<String>,
+    ) -> NodeResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::BlockPeer(peer_id, reason.into(), tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn unblock_peer(&self, peer_id: PeerId) -> NodeResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(HostCommand::UnblockPeer(peer_id, tx))
+            .await
+            .map_err(|_| NodeError::TunnelClosed)?;
+        rx.await.map_err(|_| NodeError::TunnelClosed)
+    }
+
+    pub async fn shutdown(mut self) {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(HostCommand::Shutdown(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+pub struct HostHub;
+
+impl HostHub {
+    pub async fn start(
+        identity: PeerIdentity,
+        config: HostConfig,
+        tun: TunIO,
+    ) -> NodeResult<HostHandle> {
+        let sock = Arc::new(UdpSocket::bind(config.bind_addr).await?);
+        let local_addr = sock.local_addr()?;
+
+        let local_addrs = if local_addr.ip().is_unspecified() {
+            detect_local_endpoints(local_addr.port())
+        } else {
+            vec![local_addr]
+        };
+
+        let mut upnp_lease = None;
+        let mut upnp_addr = None;
+        if config.enable_upnp {
+            if let Some(lan_ip) = local_addrs.iter().find(|a| a.is_ipv4()).map(|a| a.ip()) {
+                if let Some(lease) =
+                    UpnpLease::try_map_udp(lan_ip, local_addr.port(), "PeerBus Host", 3600).await
+                {
+                    upnp_addr = Some(lease.external_addr);
+                    upnp_lease = Some(lease);
+                }
+            }
+        }
+
+        let stun_addr = if config.enable_stun {
+            discover_public_addr_via_stun(&sock, Duration::from_millis(900)).await
+        } else {
+            None
+        };
+
+        let nat_report = NatReport {
+            upnp_addr,
+            stun_addr,
+            local_addrs,
+        };
+
+        let host_peer_id = identity.peer_id.clone();
+        let host_ed25519_pub = identity.verifying_key_bytes();
+        let lobby_id = config.lobby_id.clone();
+        let allocator = SubnetAllocator::new(
+            DEFAULT_SUBNET_PREFIX[0],
+            DEFAULT_SUBNET_PREFIX[1],
+            config.max_players,
+        );
+        let host_ip = allocator.host_ip();
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+
+        let state = HubState {
+            identity,
+            config,
+            acl_created_at: unix_now(),
+            acl: None,
+            allocator,
+            sock: sock.clone(),
+            tun,
+            nat_path_hint: if nat_report.upnp_addr.is_some() {
+                NatPathKind::DirectUpnp
+            } else if nat_report.stun_addr.is_some() {
+                NatPathKind::DirectPunch
+            } else {
+                NatPathKind::HostLocal
+            },
+            peers_by_slot: HashMap::new(),
+            slot_by_peer_id: HashMap::new(),
+            slot_by_ip: HashMap::new(),
+            slot_by_addr: HashMap::new(),
+            pending_challenges: HashMap::new(),
+        };
+
+        let task = tokio::spawn(run_hub(state, cmd_rx, upnp_lease));
+
+        Ok(HostHandle {
+            cmd_tx,
+            local_addr,
+            nat_report,
+            host_peer_id,
+            host_ed25519_pub,
+            lobby_id,
+            host_ip,
+            task: Some(task),
+        })
+    }
+}
+
+struct HubState {
+    identity: PeerIdentity,
+    config: HostConfig,
+    acl_created_at: u64,
+    acl: Option<AccessControl>,
+    allocator: SubnetAllocator,
+    sock: Arc<UdpSocket>,
+    tun: TunIO,
+    nat_path_hint: NatPathKind,
+    peers_by_slot: HashMap<u16, ConnectedSession>,
+    slot_by_peer_id: HashMap<PeerId, u16>,
+    slot_by_ip: HashMap<Ipv4Addr, u16>,
+    slot_by_addr: HashMap<SocketAddr, u16>,
+    pending_challenges: HashMap<[u8; 32], PendingChallenge>,
+}
+
+impl HubState {
+    fn ensure_acl(&mut self) -> &mut AccessControl {
+        if self.acl.is_none() {
+            self.acl = Some(AccessControl::new(
+                self.config.lobby_id.clone(),
+                self.config.visibility,
+                self.config.password.as_deref(),
+                self.config.max_players,
+            ));
+        }
+        self.acl.as_mut().unwrap()
+    }
+
+    fn lobby_info(&mut self) -> LobbyInfo {
+        let host_ip = self.allocator.host_ip();
+        let player_count = 1 + self.peers_by_slot.len() as u16;
+        let name = self.config.name.clone();
+        let game = self.config.game.clone();
+        let tags = self.config.tags.clone();
+        let host_peer_id = self.identity.peer_id.clone();
+        let host_name = self.identity.display_name.clone();
+        let created_at = self.acl_created_at;
+        let acl = self.ensure_acl();
+        LobbyInfo {
+            lobby_id: acl.lobby_id.clone(),
+            name,
+            game,
+            tags,
+            host_peer_id,
+            host_name,
+            visibility: acl.visibility,
+            has_password: acl.has_password(),
+            locked: acl.locked,
+            whitelist_only: acl.whitelist_only,
+            max_players: acl.max_players,
+            player_count,
+            host_virtual_ip: host_ip,
+            created_at,
+        }
+    }
+
+    fn peer_list(&self) -> Vec<ConnectedPeerInfo> {
+        let mut list = Vec::with_capacity(1 + self.peers_by_slot.len());
+        list.push(ConnectedPeerInfo {
+            peer_id: self.identity.peer_id.clone(),
+            display_name: self.identity.display_name.clone(),
+            peer_slot: 1,
+            virtual_ip: self.allocator.host_ip(),
+            ping_ms: Some(0),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            nat_path: NatPathKind::HostLocal,
+            joined_at: self.acl_created_at,
+            is_host: true,
+        });
+        let mut guests: Vec<&ConnectedSession> = self.peers_by_slot.values().collect();
+        guests.sort_by_key(|p| p.slot);
+        for p in guests {
+            list.push(ConnectedPeerInfo {
+                peer_id: p.peer_id.clone(),
+                display_name: p.display_name.clone(),
+                peer_slot: p.slot,
+                virtual_ip: p.virtual_ip,
+                ping_ms: p.ping_ms,
+                rx_bytes: p.rx_bytes,
+                tx_bytes: p.tx_bytes,
+                nat_path: p.nat_path,
+                joined_at: p.joined_at,
+                is_host: false,
+            });
+        }
+        list
+    }
+
+    fn subnet_net(&self) -> Ipv4Addr {
+        Ipv4Addr::new(DEFAULT_SUBNET_PREFIX[0], DEFAULT_SUBNET_PREFIX[1], 0, 0)
+    }
+
+    async fn handle_udp(&mut self, packet: &[u8], remote_addr: SocketAddr) {
+        let Ok(header) = FrameHeader::decode(packet) else {
+            return;
+        };
+        let payload = &packet[HEADER_LEN..];
+
+        match header.kind {
+            FrameKind::HandshakeHello => {
+                self.handle_hello(payload, remote_addr).await;
+            }
+            FrameKind::HandshakeInit => {
+                self.handle_init(payload, remote_addr).await;
+            }
+            FrameKind::UnicastIp
+            | FrameKind::BroadcastIp
+            | FrameKind::Keepalive
+            | FrameKind::Ping
+            | FrameKind::Pong => {
+                self.handle_encrypted_frame(header, &packet[..HEADER_LEN], payload, remote_addr)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_hello(&mut self, payload: &[u8], remote_addr: SocketAddr) {
+        let Ok(hello) = serde_json::from_slice::<HandshakeHelloPayload>(payload) else {
+            return;
+        };
+        let Ok(sig): Result<[u8; 64], _> = hello.signature.try_into() else {
+            return;
+        };
+        let signable = HandshakeHelloPayload::signable_bytes(
+            &hello.peer_id,
+            &hello.display_name,
+            &hello.ed25519_pub,
+            &hello.x25519_pub,
+            hello.timestamp,
+        );
+        if verify_peer_signature(&hello.peer_id, &hello.ed25519_pub, &signable, &sig).is_err() {
+            return;
+        }
+
+        if self.pending_challenges.len() >= MAX_PENDING_CHALLENGES {
+            let now = Instant::now();
+            self.pending_challenges
+                .retain(|_, ch| now.duration_since(ch.created_at) < CHALLENGE_TTL);
+            if self.pending_challenges.len() >= MAX_PENDING_CHALLENGES {
+                return;
+            }
+        }
+
+        let keypair = EphemeralKeypair::generate();
+        let mut cookie = [0u8; 32];
+        let mut challenge_nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut cookie);
+        rand::thread_rng().fill_bytes(&mut challenge_nonce);
+
+        let sign_bytes = HandshakeChallengePayload::signable_bytes(
+            &self.config.lobby_id,
+            &cookie,
+            &challenge_nonce,
+            &self.identity.peer_id,
+            &keypair.public,
+        );
+        let host_sig = self.identity.sign(&sign_bytes).to_vec();
+
+        let challenge = HandshakeChallengePayload {
+            lobby_id: self.config.lobby_id.clone(),
+            cookie,
+            challenge_nonce,
+            host_peer_id: self.identity.peer_id.clone(),
+            host_ed25519_pub: self.identity.verifying_key_bytes(),
+            host_x25519_pub: keypair.public,
+            signature: host_sig,
+        };
+
+        self.pending_challenges.insert(
+            cookie,
+            PendingChallenge {
+                keypair,
+                challenge_nonce,
+                peer_id: hello.peer_id,
+                created_at: Instant::now(),
+            },
+        );
+
+        let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeChallenge, &challenge)
+            .await;
+    }
+
+    async fn handle_init(&mut self, payload: &[u8], remote_addr: SocketAddr) {
+        let Ok(init) = serde_json::from_slice::<HandshakeInitPayload>(payload) else {
+            return;
+        };
+        let Ok(sig): Result<[u8; 64], _> = init.signature.try_into() else {
+            return;
+        };
+        let signable = HandshakeInitPayload::signable_bytes(
+            &init.peer_id,
+            &init.ed25519_pub,
+            &init.x25519_pub,
+            &init.challenge_nonce,
+            &init.cookie,
+            init.password_proof.as_ref(),
+        );
+        if verify_peer_signature(&init.peer_id, &init.ed25519_pub, &signable, &sig).is_err() {
+            return;
+        }
+
+        let Some(pending) = self.pending_challenges.remove(&init.cookie) else {
+            return;
+        };
+        if pending.created_at.elapsed() > CHALLENGE_TTL
+            || pending.challenge_nonce != init.challenge_nonce
+            || pending.peer_id != init.peer_id
+        {
+            return;
+        }
+
+        let active_guests = if self.slot_by_peer_id.contains_key(&init.peer_id) {
+            self.peers_by_slot.len().saturating_sub(1)
+        } else {
+            self.peers_by_slot.len()
+        };
+        let current_players = 1 + active_guests as u16;
+        let check_res = self.ensure_acl().check_join(
+            &init.peer_id,
+            current_players,
+            &pending.challenge_nonce,
+            init.password_proof.as_ref(),
+        );
+
+        if let Err(ProtoError::AccessDenied(reason)) = check_res {
+            let reject = HandshakeRejectPayload { reason };
+            let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeReject, &reject)
+                .await;
+            return;
+        } else if check_res.is_err() {
+            return;
+        }
+
+        if let Some(old_slot) = self.slot_by_peer_id.remove(&init.peer_id) {
+            if let Some(old_session) = self.peers_by_slot.remove(&old_slot) {
+                self.slot_by_ip.remove(&old_session.virtual_ip);
+                self.slot_by_addr.remove(&old_session.remote_addr);
+            }
+            self.allocator.release(&init.peer_id);
+        }
+
+        let Ok((slot, virtual_ip)) = self.allocator.allocate_guest(init.peer_id.clone()) else {
+            let reject = HandshakeRejectPayload {
+                reason: peerbus_proto::lobby::JoinRejection::LobbyFull,
+            };
+            let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeReject, &reject)
+                .await;
+            return;
+        };
+
+        let keys = pending
+            .keypair
+            .derive_session(&init.x25519_pub, &self.config.lobby_id, false);
+        let nat_path = if remote_addr.ip().is_loopback() {
+            NatPathKind::HostLocal
+        } else if remote_addr.is_ipv6() {
+            NatPathKind::DirectIpv6
+        } else {
+            self.nat_path_hint
+        };
+
+        let session = ConnectedSession {
+            peer_id: init.peer_id.clone(),
+            display_name: peerbus_proto::identity::sanitize_display_name(init.display_name),
+            slot,
+            virtual_ip,
+            remote_addr,
+            keys,
+            nat_path,
+            ping_ms: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            joined_at: unix_now(),
+            last_seen: Instant::now(),
+        };
+
+        self.slot_by_peer_id.insert(init.peer_id, slot);
+        self.slot_by_ip.insert(virtual_ip, slot);
+        self.slot_by_addr.insert(remote_addr, slot);
+        self.peers_by_slot.insert(slot, session);
+
+        let lobby_info = self.lobby_info();
+        let peers = self.peer_list();
+        let ack = HandshakeAckPayload {
+            assigned_slot: slot,
+            assigned_ip: virtual_ip,
+            host_ip: self.allocator.host_ip(),
+            subnet_mask: DEFAULT_SUBNET_MASK,
+            lobby_info,
+            peers,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&ack) {
+            if let Some(session) = self.peers_by_slot.get_mut(&slot) {
+                let _ = send_encrypted(&self.sock, session, FrameKind::HandshakeAck, &bytes).await;
+            }
+        }
+        self.broadcast_directory_except(Some(slot)).await;
+    }
+
+    async fn handle_encrypted_frame(
+        &mut self,
+        header: FrameHeader,
+        aad: &[u8],
+        ciphertext: &[u8],
+        remote_addr: SocketAddr,
+    ) {
+        let Some(session) = self.peers_by_slot.get_mut(&header.peer_slot) else {
+            return;
+        };
+        let Ok(plaintext) = session.keys.open(header.seq, aad, ciphertext) else {
+            return;
+        };
+        if session.remote_addr != remote_addr {
+            self.slot_by_addr.remove(&session.remote_addr);
+            session.remote_addr = remote_addr;
+            self.slot_by_addr.insert(remote_addr, header.peer_slot);
+        }
+        session.last_seen = Instant::now();
+        session.rx_bytes = session.rx_bytes.saturating_add(plaintext.len() as u64);
+        let src_vip = session.virtual_ip;
+
+        match header.kind {
+            FrameKind::Keepalive => {}
+            FrameKind::Ping => {
+                if let Ok(ping) = serde_json::from_slice::<PingPayload>(&plaintext) {
+                    let pong = PongPayload {
+                        echoed_ms: ping.sent_at_ms,
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&pong) {
+                        if let Some(sess) = self.peers_by_slot.get_mut(&header.peer_slot) {
+                            let _ = send_encrypted(&self.sock, sess, FrameKind::Pong, &bytes).await;
+                        }
+                    }
+                }
+            }
+            FrameKind::Pong => {
+                if let Ok(pong) = serde_json::from_slice::<PongPayload>(&plaintext) {
+                    let now_ms = unix_millis();
+                    let rtt = now_ms.saturating_sub(pong.echoed_ms).min(u32::MAX as u64) as u32;
+                    if let Some(sess) = self.peers_by_slot.get_mut(&header.peer_slot) {
+                        sess.ping_ms = Some(rtt);
+                    }
+                }
+            }
+            FrameKind::UnicastIp => {
+                if plaintext.len() > VIRTUAL_MTU {
+                    return;
+                }
+                let Some((src, dst)) = parse_ipv4_endpoints(&plaintext) else {
+                    return;
+                };
+                if src != src_vip {
+                    return;
+                }
+                if is_lan_broadcast_or_multicast(dst, self.subnet_net(), DEFAULT_SUBNET_MASK) {
+                    self.forward_broadcast(header.peer_slot, &plaintext).await;
+                } else if dst == self.allocator.host_ip() {
+                    let _ = self.tun.tx_to_os.try_send(plaintext);
+                } else if let Some(&dst_slot) = self.slot_by_ip.get(&dst) {
+                    if dst_slot != header.peer_slot {
+                        if let Some(dst_sess) = self.peers_by_slot.get_mut(&dst_slot) {
+                            let _ = send_encrypted(
+                                &self.sock,
+                                dst_sess,
+                                FrameKind::UnicastIp,
+                                &plaintext,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            FrameKind::BroadcastIp => {
+                if plaintext.len() > VIRTUAL_MTU {
+                    return;
+                }
+                let Some((src, dst)) = parse_ipv4_endpoints(&plaintext) else {
+                    return;
+                };
+                if src != src_vip {
+                    return;
+                }
+                if is_lan_broadcast_or_multicast(dst, self.subnet_net(), DEFAULT_SUBNET_MASK) {
+                    self.forward_broadcast(header.peer_slot, &plaintext).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn forward_broadcast(&mut self, from_slot: u16, packet: &[u8]) {
+        let _ = self.tun.tx_to_os.try_send(packet.to_vec());
+        let targets: Vec<u16> = self
+            .peers_by_slot
+            .keys()
+            .copied()
+            .filter(|&s| s != from_slot)
+            .collect();
+        for slot in targets {
+            if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
+                let _ = send_encrypted(&self.sock, sess, FrameKind::BroadcastIp, packet).await;
+            }
+        }
+    }
+
+    async fn handle_tun_outbound(&mut self, packet: Vec<u8>) {
+        if packet.len() > VIRTUAL_MTU {
+            return;
+        }
+        let Some((src, dst)) = parse_ipv4_endpoints(&packet) else {
+            return;
+        };
+        if src != self.allocator.host_ip() {
+            return;
+        }
+        if is_lan_broadcast_or_multicast(dst, self.subnet_net(), DEFAULT_SUBNET_MASK) {
+            let targets: Vec<u16> = self.peers_by_slot.keys().copied().collect();
+            for slot in targets {
+                if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
+                    let _ = send_encrypted(&self.sock, sess, FrameKind::BroadcastIp, &packet).await;
+                }
+            }
+        } else if let Some(&dst_slot) = self.slot_by_ip.get(&dst) {
+            if let Some(sess) = self.peers_by_slot.get_mut(&dst_slot) {
+                let _ = send_encrypted(&self.sock, sess, FrameKind::UnicastIp, &packet).await;
+            }
+        }
+    }
+
+    async fn disconnect_peer(&mut self, peer_id: &PeerId, reason: Option<&str>) -> bool {
+        let Some(slot) = self.slot_by_peer_id.remove(peer_id) else {
+            return false;
+        };
+        if let Some(mut sess) = self.peers_by_slot.remove(&slot) {
+            self.slot_by_ip.remove(&sess.virtual_ip);
+            self.slot_by_addr.remove(&sess.remote_addr);
+            self.allocator.release(peer_id);
+            if let Some(msg) = reason {
+                let payload = KickedPayload {
+                    reason: msg.to_owned(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&payload) {
+                    let _ = send_encrypted(&self.sock, &mut sess, FrameKind::Kicked, &bytes).await;
+                }
+            }
+            self.broadcast_directory_except(None).await;
+            return true;
+        }
+        false
+    }
+
+    async fn broadcast_directory_except(&mut self, skip_slot: Option<u16>) {
+        let dir = PeerDirectoryPayload {
+            lobby_info: self.lobby_info(),
+            peers: self.peer_list(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&dir) else {
+            return;
+        };
+        let targets: Vec<u16> = self
+            .peers_by_slot
+            .keys()
+            .copied()
+            .filter(|&s| Some(s) != skip_slot)
+            .collect();
+        for slot in targets {
+            if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
+                let _ = send_encrypted(&self.sock, sess, FrameKind::PeerDirectory, &bytes).await;
+            }
+        }
+    }
+
+    async fn tick(&mut self) {
+        let now = Instant::now();
+        self.pending_challenges
+            .retain(|_, ch| now.duration_since(ch.created_at) < CHALLENGE_TTL);
+
+        let stale: Vec<PeerId> = self
+            .peers_by_slot
+            .values()
+            .filter(|s| now.duration_since(s.last_seen) > PEER_IDLE_TIMEOUT)
+            .map(|s| s.peer_id.clone())
+            .collect();
+        for peer_id in stale {
+            self.disconnect_peer(&peer_id, None).await;
+        }
+
+        let ping = PingPayload {
+            sent_at_ms: unix_millis(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&ping) {
+            let slots: Vec<u16> = self.peers_by_slot.keys().copied().collect();
+            for slot in slots {
+                if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
+                    let _ = send_encrypted(&self.sock, sess, FrameKind::Ping, &bytes).await;
+                }
+            }
+        }
+    }
+}
+
+async fn run_hub(
+    mut state: HubState,
+    mut cmd_rx: mpsc::Receiver<HostCommand>,
+    upnp_lease: Option<UpnpLease>,
+) {
+    let mut recv_buf = vec![0u8; 2048];
+    let mut ticker = tokio::time::interval(TICK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            udp_res = state.sock.recv_from(&mut recv_buf) => {
+                if let Ok((len, addr)) = udp_res {
+                    state.handle_udp(&recv_buf[..len], addr).await;
+                }
+            }
+            tun_pkt = state.tun.rx_from_os.recv() => {
+                match tun_pkt {
+                    Some(pkt) => state.handle_tun_outbound(pkt).await,
+                    None => break,
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                match cmd {
+                    HostCommand::LobbyInfo(reply) => {
+                        let _ = reply.send(state.lobby_info());
+                    }
+                    HostCommand::ConnectedPeers(reply) => {
+                        let _ = reply.send(state.peer_list());
+                    }
+                    HostCommand::SetPassword(pw, reply) => {
+                        state.ensure_acl().set_password(pw.as_deref());
+                        state.broadcast_directory_except(None).await;
+                        let _ = reply.send(());
+                    }
+                    HostCommand::SetLocked(locked, reply) => {
+                        state.ensure_acl().set_locked(locked);
+                        state.broadcast_directory_except(None).await;
+                        let _ = reply.send(());
+                    }
+                    HostCommand::SetVisibility(vis, reply) => {
+                        state.ensure_acl().set_visibility(vis);
+                        state.broadcast_directory_except(None).await;
+                        let _ = reply.send(());
+                    }
+                    HostCommand::SetWhitelistOnly(enabled, reply) => {
+                        state.ensure_acl().set_whitelist_only(enabled);
+                        state.broadcast_directory_except(None).await;
+                        let _ = reply.send(());
+                    }
+                    HostCommand::AddWhitelist(peer_id, reply) => {
+                        state.ensure_acl().add_to_whitelist(peer_id);
+                        let _ = reply.send(());
+                    }
+                    HostCommand::RemoveWhitelist(peer_id, reply) => {
+                        state.ensure_acl().remove_from_whitelist(&peer_id);
+                        let _ = reply.send(());
+                    }
+                    HostCommand::KickPeer(peer_id, reason, reply) => {
+                        let kicked = state.disconnect_peer(&peer_id, Some(&reason)).await;
+                        let _ = reply.send(kicked);
+                    }
+                    HostCommand::BlockPeer(peer_id, reason, reply) => {
+                        let display_name = state
+                            .slot_by_peer_id
+                            .get(&peer_id)
+                            .and_then(|s| state.peers_by_slot.get(s))
+                            .map(|s| s.display_name.clone())
+                            .unwrap_or_else(|| "Unknown".into());
+                        let now = unix_now();
+                        state.ensure_acl().block_peer(peer_id.clone(), display_name, now, reason.clone());
+                        let was_online = state.disconnect_peer(&peer_id, Some(&reason)).await;
+                        let _ = reply.send(was_online);
+                    }
+                    HostCommand::UnblockPeer(peer_id, reply) => {
+                        let removed = state.ensure_acl().unblock_peer(&peer_id);
+                        let _ = reply.send(removed);
+                    }
+                    HostCommand::Shutdown(reply) => {
+                        let online: Vec<PeerId> = state.slot_by_peer_id.keys().cloned().collect();
+                        for pid in online {
+                            state.disconnect_peer(&pid, Some("host closed lobby")).await;
+                        }
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                state.tick().await;
+            }
+        }
+    }
+
+    if let Some(lease) = upnp_lease {
+        lease.unmap().await;
+    }
+}
+
+async fn send_cleartext_json<T: Serialize>(
+    sock: &UdpSocket,
+    addr: SocketAddr,
+    kind: FrameKind,
+    payload: &T,
+) -> NodeResult<()> {
+    let body = serde_json::to_vec(payload)?;
+    let header = FrameHeader {
+        kind,
+        flags: 0,
+        peer_slot: 0,
+        seq: 0,
+    };
+    let mut pkt = Vec::with_capacity(HEADER_LEN + body.len());
+    pkt.extend_from_slice(&header.encode());
+    pkt.extend_from_slice(&body);
+    sock.send_to(&pkt, addr).await?;
+    Ok(())
+}
+
+async fn send_encrypted(
+    sock: &UdpSocket,
+    session: &mut ConnectedSession,
+    kind: FrameKind,
+    plaintext: &[u8],
+) -> NodeResult<()> {
+    let seq = session.keys.next_tx_seq();
+    let header = FrameHeader {
+        kind,
+        flags: 0,
+        peer_slot: session.slot,
+        seq,
+    };
+    let hdr_bytes = header.encode();
+    let (used_seq, ciphertext) = session.keys.seal(&hdr_bytes, plaintext)?;
+    debug_assert_eq!(used_seq, seq);
+    let mut pkt = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    pkt.extend_from_slice(&hdr_bytes);
+    pkt.extend_from_slice(&ciphertext);
+    sock.send_to(&pkt, session.remote_addr).await?;
+    session.tx_bytes = session.tx_bytes.saturating_add(plaintext.len() as u64);
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
