@@ -477,4 +477,333 @@ mod tests {
         }
         host.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn malformed_tampered_replay_and_rogue_challenge_resilience() {
+        use peerbus_proto::{
+            crypto::EphemeralKeypair,
+            packet::{FrameHeader, FrameKind, HEADER_LEN},
+        };
+        use tokio::net::UdpSocket;
+
+        let host_id = PeerIdentity::generate("RealHost");
+        let rogue_id = PeerIdentity::generate("RogueHost");
+        let guest_id = PeerIdentity::generate("RealGuest");
+
+        let (host_tun, mut host_nic) = loopback_nic(32);
+        let host = HostHub::start(host_id.clone(), test_host_config(None), host_tun)
+            .await
+            .unwrap();
+        let ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+
+        let rogue_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_sock.local_addr().unwrap();
+        let mut rogue_ticket = ticket.clone();
+        rogue_ticket.endpoints = vec![rogue_addr];
+
+        let rogue_handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((len, from)) =
+                tokio::time::timeout(Duration::from_secs(2), rogue_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap_or(Err(std::io::Error::other("timeout")))
+            {
+                if FrameHeader::decode(&buf[..len]).is_ok() {
+                    let eph = EphemeralKeypair::generate();
+                    let cookie = [9u8; 32];
+                    let nonce = [8u8; 16];
+                    let sign_bytes = crate::wire::HandshakeChallengePayload::signable_bytes(
+                        &rogue_ticket.lobby_id,
+                        &cookie,
+                        &nonce,
+                        &rogue_id.peer_id,
+                        &eph.public,
+                    );
+                    let fake = crate::wire::HandshakeChallengePayload {
+                        lobby_id: rogue_ticket.lobby_id.clone(),
+                        cookie,
+                        challenge_nonce: nonce,
+                        host_peer_id: rogue_id.peer_id.clone(),
+                        host_ed25519_pub: rogue_id.verifying_key_bytes(),
+                        host_x25519_pub: eph.public,
+                        signature: rogue_id.sign(&sign_bytes).to_vec(),
+                    };
+                    let hdr = FrameHeader {
+                        kind: FrameKind::HandshakeChallenge,
+                        flags: 0,
+                        peer_slot: 0,
+                        seq: 0,
+                    };
+                    let mut out = hdr.encode().to_vec();
+                    out.extend_from_slice(&serde_json::to_vec(&fake).unwrap());
+                    let _ = rogue_sock.send_to(&out, from).await;
+                }
+            }
+        });
+
+        let (bad_tun, _bad_nic) = loopback_nic(8);
+        let mut mixed_ticket = ticket.clone();
+        mixed_ticket.endpoints.insert(0, rogue_addr);
+        let joined = GuestNode::connect(
+            guest_id.clone(),
+            GuestConfig::from_invite(mixed_ticket, None),
+            bad_tun,
+        )
+        .await
+        .unwrap();
+        let _ = rogue_handle.await;
+
+        let junk_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let _ = junk_sock.send_to(b"PB01", host.local_addr()).await;
+        let _ = junk_sock.send_to(b"BAD!123456789012", host.local_addr()).await;
+        let unknown_hdr = [b'P', b'B', b'0', b'1', 250, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1];
+        let _ = junk_sock.send_to(&unknown_hdr, host.local_addr()).await;
+
+        let raw_peer = PeerIdentity::generate("RawTamperPeer");
+        let raw_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_eph = EphemeralKeypair::generate();
+        let ed_pub = raw_peer.verifying_key_bytes();
+        let hs = crate::wire::HandshakeHelloPayload::signable_bytes(
+            &raw_peer.peer_id,
+            "RawTamperPeer",
+            &ed_pub,
+            &raw_eph.public,
+            1,
+        );
+        let hello = crate::wire::HandshakeHelloPayload {
+            peer_id: raw_peer.peer_id.clone(),
+            display_name: "RawTamperPeer".into(),
+            ed25519_pub: ed_pub,
+            x25519_pub: raw_eph.public,
+            timestamp: 1,
+            signature: raw_peer.sign(&hs).to_vec(),
+        };
+        let mut hpkt = FrameHeader {
+            kind: FrameKind::HandshakeHello,
+            flags: 0,
+            peer_slot: 0,
+            seq: 0,
+        }
+        .encode()
+        .to_vec();
+        hpkt.extend_from_slice(&serde_json::to_vec(&hello).unwrap());
+        raw_sock.send_to(&hpkt, host.local_addr()).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = raw_sock.recv_from(&mut buf).await.unwrap();
+        let ch: crate::wire::HandshakeChallengePayload =
+            serde_json::from_slice(&buf[HEADER_LEN..len]).unwrap();
+        let isig = crate::wire::HandshakeInitPayload::signable_bytes(
+            &raw_peer.peer_id,
+            "RawTamperPeer",
+            &ed_pub,
+            &raw_eph.public,
+            &ch.challenge_nonce,
+            &ch.cookie,
+            None,
+        );
+        let init = crate::wire::HandshakeInitPayload {
+            peer_id: raw_peer.peer_id.clone(),
+            display_name: "RawTamperPeer".into(),
+            ed25519_pub: ed_pub,
+            x25519_pub: raw_eph.public,
+            challenge_nonce: ch.challenge_nonce,
+            cookie: ch.cookie,
+            password_proof: None,
+            signature: raw_peer.sign(&isig).to_vec(),
+        };
+        let mut ipkt = FrameHeader {
+            kind: FrameKind::HandshakeInit,
+            flags: 0,
+            peer_slot: 0,
+            seq: 0,
+        }
+        .encode()
+        .to_vec();
+        ipkt.extend_from_slice(&serde_json::to_vec(&init).unwrap());
+        raw_sock.send_to(&ipkt, host.local_addr()).await.unwrap();
+
+        let (alen, _) = raw_sock.recv_from(&mut buf).await.unwrap();
+        let ahdr = FrameHeader::decode(&buf[..alen]).unwrap();
+        assert_eq!(ahdr.kind, FrameKind::HandshakeAck);
+
+        let mut keys = raw_eph.derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true);
+        let plain = keys.open(ahdr.seq, &buf[..HEADER_LEN], &buf[HEADER_LEN..alen]).unwrap();
+        let ack: crate::wire::HandshakeAckPayload = serde_json::from_slice(&plain).unwrap();
+
+        let good_ip = build_test_ipv4_udp_packet(ack.assigned_ip, ack.host_ip, 5000, 5000, b"ok");
+        let hdr = FrameHeader {
+            kind: FrameKind::UnicastIp,
+            flags: 0,
+            peer_slot: ack.assigned_slot,
+            seq: keys.next_tx_seq(),
+        };
+        let mut hdr_bytes = hdr.encode();
+        let (_, ct) = keys.seal(&hdr_bytes, &good_ip).unwrap();
+
+        let mut tampered_ct = hdr_bytes.to_vec();
+        tampered_ct.extend_from_slice(&ct);
+        let last = tampered_ct.len() - 1;
+        tampered_ct[last] ^= 0xFF;
+        raw_sock.send_to(&tampered_ct, host.local_addr()).await.unwrap();
+
+        hdr_bytes[5] = 0x77;
+        let mut tampered_aad = hdr_bytes.to_vec();
+        tampered_aad.extend_from_slice(&ct);
+        raw_sock.send_to(&tampered_aad, host.local_addr()).await.unwrap();
+
+        hdr_bytes[5] = 0;
+        let mut valid_wire = hdr_bytes.to_vec();
+        valid_wire.extend_from_slice(&ct);
+        raw_sock.send_to(&valid_wire, host.local_addr()).await.unwrap();
+
+        let rx1 = tokio::time::timeout(Duration::from_secs(2), host_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx1, good_ip);
+
+        raw_sock.send_to(&valid_wire, host.local_addr()).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), host_nic.recv_packet())
+                .await
+                .is_err()
+        );
+
+        joined.disconnect().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_directory_rtt_disconnect_shutdown_and_stress() {
+        let host_id = PeerIdentity::generate("Host");
+        let a_id = PeerIdentity::generate("Alice");
+        let b_id = PeerIdentity::generate("Bob");
+
+        let (host_tun, host_nic) = loopback_nic(256);
+        let (a_tun, a_nic) = loopback_nic(256);
+        let (b_tun, mut b_nic) = loopback_nic(256);
+
+        let host = HostHub::start(host_id, test_host_config(None), host_tun)
+            .await
+            .unwrap();
+        let ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+
+        let guest_a = GuestNode::connect(a_id, GuestConfig::from_invite(ticket.clone(), None), a_tun)
+            .await
+            .unwrap();
+        assert_eq!(guest_a.peers().len(), 2);
+
+        let guest_b = GuestNode::connect(b_id, GuestConfig::from_invite(ticket, None), b_tun)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(guest_a.peers().len(), 3);
+        assert_eq!(guest_b.peers().len(), 3);
+
+        host.set_locked(true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(guest_a.lobby_info().locked);
+        assert!(guest_b.lobby_info().locked);
+
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let peers = host.connected_peers().await.unwrap();
+        assert!(peers.iter().filter(|p| !p.is_host).all(|p| p.ping_ms.is_some()));
+
+        let a_ip = guest_a.assigned_ip();
+        let b_ip = guest_b.assigned_ip();
+        let h_ip = host.virtual_ip();
+        let a_send = tokio::spawn(async move {
+            for i in 0u16..40 {
+                let pkt = build_test_ipv4_udp_packet(
+                    a_ip,
+                    b_ip,
+                    3000 + i,
+                    4000 + i,
+                    format!("msg-{i}").as_bytes(),
+                );
+                a_nic.send_packet(pkt).await.unwrap();
+            }
+            a_nic
+        });
+        let b_send = tokio::spawn(async move {
+            for _ in 0..40 {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), b_nic.recv_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pkt[12..16], a_ip.octets());
+            }
+            b_nic
+        });
+        let _a_nic = a_send.await.unwrap();
+        let mut _b_nic = b_send.await.unwrap();
+
+        let mcast = build_test_ipv4_udp_packet(
+            h_ip,
+            Ipv4Addr::new(224, 0, 0, 251),
+            5353,
+            5353,
+            b"mdns-query",
+        );
+        host_nic.send_packet(mcast.clone()).await.unwrap();
+        let rx_mcast = tokio::time::timeout(Duration::from_secs(2), _b_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_mcast, mcast);
+
+        let peers_after = host.connected_peers().await.unwrap();
+        let alice_info = peers_after.iter().find(|p| p.virtual_ip == a_ip).unwrap();
+        assert!(alice_info.rx_bytes >= 40 * 30);
+
+        guest_b.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(host.connected_peers().await.unwrap().len(), 2);
+        assert_eq!(guest_a.peers().len(), 2);
+
+        host.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!guest_a.is_connected());
+        assert_eq!(guest_a.disconnect_reason().as_deref(), Some("host closed lobby"));
+    }
+
+    #[tokio::test]
+    async fn ipv6_host_and_guest_end_to_end() {
+        let host_id = PeerIdentity::generate("V6Host");
+        let guest_id = PeerIdentity::generate("V6Guest");
+        let (host_tun, mut host_nic) = loopback_nic(16);
+        let (guest_tun, guest_nic) = loopback_nic(16);
+
+        let mut cfg = test_host_config(Some("v6pass"));
+        cfg.bind_addr = "[::1]:0".parse().unwrap();
+
+        let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
+        assert!(host.local_addr().is_ipv6());
+
+        let invite = host.invite_ticket().await.unwrap();
+        let ticket = InviteTicket::decode(&invite).unwrap();
+        assert!(ticket.endpoints.iter().all(|e| e.is_ipv6()));
+
+        let g_cfg = GuestConfig::from_invite(ticket, Some("v6pass".into()));
+        assert!(g_cfg.bind_addr.is_ipv6());
+
+        let guest = GuestNode::connect(guest_id, g_cfg, guest_tun).await.unwrap();
+        let pkt = build_test_ipv4_udp_packet(
+            guest.assigned_ip(),
+            host.virtual_ip(),
+            9000,
+            9001,
+            b"ipv6-tunnel-ok",
+        );
+        guest_nic.send_packet(pkt.clone()).await.unwrap();
+        let rx = tokio::time::timeout(Duration::from_secs(2), host_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx, pkt);
+
+        guest.disconnect().await;
+        host.shutdown().await;
+    }
 }

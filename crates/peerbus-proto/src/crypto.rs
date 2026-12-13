@@ -70,10 +70,21 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    fn accept(&mut self, seq: u64) -> bool {
+    fn check(&self, seq: u64) -> bool {
         if seq == 0 {
             return false;
         }
+        if seq > self.highest_seq {
+            return true;
+        }
+        let diff = self.highest_seq - seq;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    fn commit(&mut self, seq: u64) {
         if seq > self.highest_seq {
             let shift = seq - self.highest_seq;
             self.bitmap = if shift >= 64 {
@@ -82,18 +93,12 @@ impl ReplayWindow {
                 (self.bitmap << shift) | 1
             };
             self.highest_seq = seq;
-            return true;
+            return;
         }
         let diff = self.highest_seq - seq;
-        if diff >= 64 {
-            return false;
+        if diff < 64 {
+            self.bitmap |= 1u64 << diff;
         }
-        let mask = 1u64 << diff;
-        if (self.bitmap & mask) != 0 {
-            return false;
-        }
-        self.bitmap |= mask;
-        true
     }
 }
 
@@ -124,13 +129,16 @@ impl SessionKeys {
     }
 
     pub fn open(&mut self, seq: u64, aad: &[u8], ciphertext: &[u8]) -> ProtoResult<Vec<u8>> {
-        if !self.replay.accept(seq) {
+        if !self.replay.check(seq) {
             return Err(ProtoError::ReplayRejected(seq));
         }
         let nonce = seq_to_nonce(seq);
-        self.rx
+        let plaintext = self
+            .rx
             .decrypt(&nonce, Payload { msg: ciphertext, aad })
-            .map_err(|_| ProtoError::CryptoFailure)
+            .map_err(|_| ProtoError::CryptoFailure)?;
+        self.replay.commit(seq);
+        Ok(plaintext)
     }
 }
 
@@ -190,6 +198,11 @@ mod tests {
 
         let (s3, ct3) = client.seal(aad, b"secret").unwrap();
         assert!(matches!(host.open(s3, b"bad", &ct3), Err(ProtoError::CryptoFailure)));
+        assert!(matches!(
+            host.open(u64::MAX, aad, b"forged-high-seq-dos"),
+            Err(ProtoError::CryptoFailure)
+        ));
+        assert_eq!(host.open(s3, aad, &ct3).unwrap(), b"secret");
     }
 
     #[test]
