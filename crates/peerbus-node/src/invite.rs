@@ -70,7 +70,42 @@ mod tests {
         };
         let encoded = ticket.encode().unwrap();
         assert!(encoded.starts_with(INVITE_PREFIX));
-        let decoded = InviteTicket::decode(&encoded).unwrap();
+        let decoded = InviteTicket::decode(&format!("  {encoded}\n")).unwrap();
         assert_eq!(decoded, ticket);
+    }
+
+    #[test]
+    fn invite_rejects_malformed_inputs() {
+        let host = PeerIdentity::generate("Host");
+        assert!(matches!(
+            InviteTicket::decode("pb2:abc"),
+            Err(NodeError::Invite(_))
+        ));
+        assert!(matches!(
+            InviteTicket::decode("pb1:!!!invalid!!!"),
+            Err(NodeError::Invite(_))
+        ));
+
+        let empty_endpoints = InviteTicket {
+            lobby_id: "room".into(),
+            lobby_name: String::new(),
+            endpoints: vec![],
+            host_peer_id: host.peer_id.clone(),
+            host_ed25519_pub: host.verifying_key_bytes(),
+            has_password: false,
+            game: None,
+        };
+        assert!(matches!(empty_endpoints.encode(), Err(NodeError::Invite(_))));
+
+        let bad_peer = InviteTicket {
+            lobby_id: "room".into(),
+            lobby_name: String::new(),
+            endpoints: vec!["127.0.0.1:5000".parse().unwrap()],
+            host_peer_id: PeerId("not_a_peer_id".into()),
+            host_ed25519_pub: host.verifying_key_bytes(),
+            has_password: false,
+            game: None,
+        };
+        assert!(matches!(bad_peer.encode(), Err(NodeError::Invite(_))));
     }
 }

@@ -71,3 +71,52 @@ pub enum SignalingResponse {
         message: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lobby::{GameDescriptor, LobbyVisibility};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn signaling_json_roundtrips() {
+        let req = SignalingRequest::PublishLobby {
+            lobby: LobbyInfo {
+                lobby_id: "pb-pub-1".into(),
+                name: "General LAN".into(),
+                game: Some(GameDescriptor {
+                    app_id: Some(480),
+                    title: "Spacewar".into(),
+                    version_tag: "1.0".into(),
+                    mode_tag: "Co-op".into(),
+                }),
+                tags: vec!["coop".into()],
+                host_peer_id: PeerId("pb_00112233445566778899aabb".into()),
+                host_name: "Host".into(),
+                visibility: LobbyVisibility::Public,
+                has_password: false,
+                locked: false,
+                whitelist_only: false,
+                max_players: 8,
+                player_count: 1,
+                host_virtual_ip: Ipv4Addr::new(100, 88, 0, 1),
+                created_at: 1000,
+            },
+            host_endpoints: vec!["203.0.113.10:51820".parse().unwrap()],
+            host_x25519_pub: "aa".repeat(32),
+            host_ed25519_pub: "bb".repeat(32),
+            signature_hex: "cc".repeat(64),
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: SignalingRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, SignalingRequest::PublishLobby { .. }));
+
+        let resp = SignalingResponse::Published {
+            lobby_id: "pb-pub-1".into(),
+            expires_in_secs: 60,
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_decoded: SignalingResponse = serde_json::from_str(&resp_json).unwrap();
+        assert!(matches!(resp_decoded, SignalingResponse::Published { expires_in_secs: 60, .. }));
+    }
+}

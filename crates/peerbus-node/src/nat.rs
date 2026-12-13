@@ -292,4 +292,46 @@ mod tests {
         let parsed = parse_stun_binding_response(&resp, &txn_id).unwrap();
         assert_eq!(parsed, "203.0.113.77:51820".parse().unwrap());
     }
+
+    #[tokio::test]
+    async fn stun_udp_probe_ignores_noise_and_extracts_mapped_addr() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let expected_client = client.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (len, from) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(len, 20);
+            let mut txn_id = [0u8; 12];
+            txn_id.copy_from_slice(&buf[8..20]);
+
+            let _ = server.send_to(b"noise-packet", from).await;
+
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+            resp.extend_from_slice(&12u16.to_be_bytes());
+            resp.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+            resp.extend_from_slice(&txn_id);
+            resp.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            resp.extend_from_slice(&8u16.to_be_bytes());
+            resp.push(0);
+            resp.push(0x01);
+            let xor_port = from.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            resp.extend_from_slice(&xor_port.to_be_bytes());
+            let IpAddr::V4(v4) = from.ip() else { unreachable!() };
+            let magic = STUN_MAGIC_COOKIE.to_be_bytes();
+            for (i, oct) in v4.octets().iter().enumerate() {
+                resp.push(oct ^ magic[i]);
+            }
+            server.send_to(&resp, from).await.unwrap();
+        });
+
+        let mapped = probe_stun_server(&client, server_addr, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(mapped, expected_client);
+        srv_task.await.unwrap();
+    }
 }

@@ -806,4 +806,160 @@ mod tests {
         guest.disconnect().await;
         host.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn concurrent_joins_and_authenticated_nat_roaming() {
+        use peerbus_proto::{
+            crypto::EphemeralKeypair,
+            packet::{FrameHeader, FrameKind, HEADER_LEN},
+        };
+        use tokio::net::UdpSocket;
+
+        let host_id = PeerIdentity::generate("RaceHost");
+        let mut cfg = test_host_config(Some("racepw"));
+        cfg.max_players = 16;
+        let (host_tun, host_nic) = loopback_nic(64);
+        let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
+        let ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+
+        let mut join_handles = Vec::new();
+        for i in 0..10 {
+            let pid = PeerIdentity::generate(format!("Racer{i}"));
+            let t = ticket.clone();
+            join_handles.push(tokio::spawn(async move {
+                let (tun, nic) = loopback_nic(16);
+                let g = GuestNode::connect(pid, GuestConfig::from_invite(t, Some("racepw".into())), tun)
+                    .await
+                    .unwrap();
+                (g, nic)
+            }));
+        }
+
+        let mut guests = Vec::new();
+        let mut nics = Vec::new();
+        for h in join_handles {
+            let (g, nic) = h.await.unwrap();
+            guests.push(g);
+            nics.push(nic);
+        }
+
+        let ips: std::collections::BTreeSet<Ipv4Addr> =
+            guests.iter().map(|g| g.assigned_ip()).collect();
+        assert_eq!(ips.len(), 10);
+        assert_eq!(host.connected_peers().await.unwrap().len(), 11);
+
+        let roam_peer = PeerIdentity::generate("Roamer");
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let eph = EphemeralKeypair::generate();
+        let ed_pub = roam_peer.verifying_key_bytes();
+        let hs = crate::wire::HandshakeHelloPayload::signable_bytes(
+            &roam_peer.peer_id,
+            "Roamer",
+            &ed_pub,
+            &eph.public,
+            1,
+        );
+        let hello = crate::wire::HandshakeHelloPayload {
+            peer_id: roam_peer.peer_id.clone(),
+            display_name: "Roamer".into(),
+            ed25519_pub: ed_pub,
+            x25519_pub: eph.public,
+            timestamp: 1,
+            signature: roam_peer.sign(&hs).to_vec(),
+        };
+        let mut hpkt = FrameHeader {
+            kind: FrameKind::HandshakeHello,
+            flags: 0,
+            peer_slot: 0,
+            seq: 0,
+        }
+        .encode()
+        .to_vec();
+        hpkt.extend_from_slice(&serde_json::to_vec(&hello).unwrap());
+        sock_a.send_to(&hpkt, host.local_addr()).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = sock_a.recv_from(&mut buf).await.unwrap();
+        let ch: crate::wire::HandshakeChallengePayload =
+            serde_json::from_slice(&buf[HEADER_LEN..len]).unwrap();
+        let pw_proof = peerbus_proto::crypto::compute_password_proof(
+            &peerbus_proto::crypto::hash_lobby_password(&ticket.lobby_id, "racepw"),
+            &ch.challenge_nonce,
+        );
+        let isig = crate::wire::HandshakeInitPayload::signable_bytes(
+            &roam_peer.peer_id,
+            "Roamer",
+            &ed_pub,
+            &eph.public,
+            &ch.challenge_nonce,
+            &ch.cookie,
+            Some(&pw_proof),
+        );
+        let init = crate::wire::HandshakeInitPayload {
+            peer_id: roam_peer.peer_id.clone(),
+            display_name: "Roamer".into(),
+            ed25519_pub: ed_pub,
+            x25519_pub: eph.public,
+            challenge_nonce: ch.challenge_nonce,
+            cookie: ch.cookie,
+            password_proof: Some(pw_proof),
+            signature: roam_peer.sign(&isig).to_vec(),
+        };
+        let mut ipkt = FrameHeader {
+            kind: FrameKind::HandshakeInit,
+            flags: 0,
+            peer_slot: 0,
+            seq: 0,
+        }
+        .encode()
+        .to_vec();
+        ipkt.extend_from_slice(&serde_json::to_vec(&init).unwrap());
+        sock_a.send_to(&ipkt, host.local_addr()).await.unwrap();
+
+        let (alen, _) = sock_a.recv_from(&mut buf).await.unwrap();
+        let ahdr = FrameHeader::decode(&buf[..alen]).unwrap();
+        let mut keys = eph.derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true);
+        let plain = keys.open(ahdr.seq, &buf[..HEADER_LEN], &buf[HEADER_LEN..alen]).unwrap();
+        let ack: crate::wire::HandshakeAckPayload = serde_json::from_slice(&plain).unwrap();
+
+        let ping_payload = serde_json::to_vec(&crate::wire::PingPayload { sent_at_ms: 42 }).unwrap();
+        let ping_hdr = FrameHeader {
+            kind: FrameKind::Ping,
+            flags: 0,
+            peer_slot: ack.assigned_slot,
+            seq: keys.next_tx_seq(),
+        }
+        .encode();
+        let (_, ping_ct) = keys.seal(&ping_hdr, &ping_payload).unwrap();
+        let mut roamed_pkt = ping_hdr.to_vec();
+        roamed_pkt.extend_from_slice(&ping_ct);
+
+        sock_b.send_to(&roamed_pkt, host.local_addr()).await.unwrap();
+        let (plen, _) = tokio::time::timeout(Duration::from_secs(2), sock_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let phdr = FrameHeader::decode(&buf[..plen]).unwrap();
+        assert_eq!(phdr.kind, FrameKind::Pong);
+
+        let reply_pkt =
+            build_test_ipv4_udp_packet(host.virtual_ip(), ack.assigned_ip, 8000, 8001, b"after-roam");
+        host_nic.send_packet(reply_pkt.clone()).await.unwrap();
+        let (rlen, _) = tokio::time::timeout(Duration::from_secs(2), sock_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let rhdr = FrameHeader::decode(&buf[..rlen]).unwrap();
+        assert_eq!(rhdr.kind, FrameKind::UnicastIp);
+        let decrypted = keys
+            .open(rhdr.seq, &buf[..HEADER_LEN], &buf[HEADER_LEN..rlen])
+            .unwrap();
+        assert_eq!(decrypted, reply_pkt);
+
+        for g in guests {
+            g.disconnect().await;
+        }
+        host.shutdown().await;
+    }
 }
