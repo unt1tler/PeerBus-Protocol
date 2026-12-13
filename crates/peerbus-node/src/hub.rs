@@ -133,10 +133,8 @@ impl HostHandle {
 
     pub fn endpoints(&self) -> Vec<SocketAddr> {
         let mut list = self.nat_report.collect_endpoints();
-        if list.is_empty() || !self.local_addr.ip().is_unspecified() {
-            if !self.local_addr.ip().is_unspecified() && !list.contains(&self.local_addr) {
-                list.push(self.local_addr);
-            }
+        if !self.local_addr.ip().is_unspecified() && !list.contains(&self.local_addr) {
+            list.push(self.local_addr);
         }
         list
     }

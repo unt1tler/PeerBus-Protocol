@@ -327,8 +327,8 @@ impl SubnetAllocator {
             return Ok((slot, self.ip_for_slot(slot)));
         }
         for slot in 2..=self.max_host_octets {
-            if !self.assigned.contains_key(&slot) {
-                self.assigned.insert(slot, peer_id);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.assigned.entry(slot) {
+                e.insert(peer_id);
                 return Ok((slot, self.ip_for_slot(slot)));
             }
         }
