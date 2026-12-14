@@ -1,8 +1,14 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Once,
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+static RUSTLS_INIT: Once = Once::new();
 
 pub const PUNCH_MARKER: &[u8; 4] = b"PBPR";
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -98,6 +104,12 @@ pub async fn connect_relay_ws(
     if trimmed.is_empty() {
         return None;
     }
+    RUSTLS_INIT.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+    });
     match tokio::time::timeout(RELAY_CONNECT_TIMEOUT, connect_async(trimmed)).await {
         Ok(Ok((ws, _))) => Some(ws),
         _ => None,
