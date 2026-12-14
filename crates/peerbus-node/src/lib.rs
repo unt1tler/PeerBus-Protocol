@@ -37,6 +37,7 @@ mod tests {
             password: password.map(str::to_owned),
             max_players: 8,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
+            subnet_prefix: [100, 88],
             enable_stun: false,
             enable_upnp: false,
         }
@@ -961,5 +962,97 @@ mod tests {
             g.disconnect().await;
         }
         host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_live_rooms_on_distinct_subnets() {
+        let host_a_id = PeerIdentity::generate("HostA");
+        let host_b_id = PeerIdentity::generate("HostB");
+        let guest_a_id = PeerIdentity::generate("GuestA");
+        let guest_b_id = PeerIdentity::generate("GuestB");
+
+        let (ha_tun, mut ha_nic) = loopback_nic(64);
+        let (hb_tun, mut hb_nic) = loopback_nic(64);
+        let (ga_tun, mut ga_nic) = loopback_nic(64);
+        let (gb_tun, mut gb_nic) = loopback_nic(64);
+
+        let mut cfg_a = test_host_config(None);
+        cfg_a.lobby_id = "room-a".into();
+        cfg_a.name = "Room A".into();
+        cfg_a.subnet_prefix = [100, 88];
+
+        let mut cfg_b = test_host_config(None);
+        cfg_b.lobby_id = "room-b".into();
+        cfg_b.name = "Room B".into();
+        cfg_b.subnet_prefix = [100, 89];
+
+        let host_a = HostHub::start(host_a_id, cfg_a, ha_tun).await.unwrap();
+        let host_b = HostHub::start(host_b_id, cfg_b, hb_tun).await.unwrap();
+        assert_eq!(host_a.virtual_ip(), Ipv4Addr::new(100, 88, 0, 1));
+        assert_eq!(host_b.virtual_ip(), Ipv4Addr::new(100, 89, 0, 1));
+
+        let ticket_a = InviteTicket::decode(&host_a.invite_ticket().await.unwrap()).unwrap();
+        let ticket_b = InviteTicket::decode(&host_b.invite_ticket().await.unwrap()).unwrap();
+
+        let guest_a = GuestNode::connect(guest_a_id, GuestConfig::from_invite(ticket_a, None), ga_tun)
+            .await
+            .unwrap();
+        let guest_b = GuestNode::connect(guest_b_id, GuestConfig::from_invite(ticket_b, None), gb_tun)
+            .await
+            .unwrap();
+        assert_eq!(guest_a.assigned_ip(), Ipv4Addr::new(100, 88, 0, 2));
+        assert_eq!(guest_b.assigned_ip(), Ipv4Addr::new(100, 89, 0, 2));
+
+        let pkt_a = build_test_ipv4_udp_packet(
+            guest_a.assigned_ip(),
+            host_a.virtual_ip(),
+            40001,
+            40002,
+            b"ping-room-a",
+        );
+        let pkt_b = build_test_ipv4_udp_packet(
+            guest_b.assigned_ip(),
+            host_b.virtual_ip(),
+            40003,
+            40004,
+            b"ping-room-b",
+        );
+        ga_nic.send_packet(pkt_a.clone()).await.unwrap();
+        gb_nic.send_packet(pkt_b.clone()).await.unwrap();
+
+        let rx_a = tokio::time::timeout(Duration::from_secs(2), ha_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let rx_b = tokio::time::timeout(Duration::from_secs(2), hb_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_a, pkt_a);
+        assert_eq!(rx_b, pkt_b);
+
+        let bcast_b = build_test_ipv4_udp_packet(
+            host_b.virtual_ip(),
+            Ipv4Addr::new(100, 89, 0, 255),
+            40005,
+            40005,
+            b"bcast-room-b",
+        );
+        hb_nic.send_packet(bcast_b.clone()).await.unwrap();
+        let rx_bcast = tokio::time::timeout(Duration::from_secs(2), gb_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_bcast, bcast_b);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ga_nic.recv_packet())
+                .await
+                .is_err()
+        );
+
+        guest_a.disconnect().await;
+        guest_b.disconnect().await;
+        host_a.shutdown().await;
+        host_b.shutdown().await;
     }
 }

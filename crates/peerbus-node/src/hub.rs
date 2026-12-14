@@ -51,6 +51,7 @@ pub struct HostConfig {
     pub password: Option<String>,
     pub max_players: u16,
     pub bind_addr: SocketAddr,
+    pub subnet_prefix: [u8; 2],
     pub enable_stun: bool,
     pub enable_upnp: bool,
 }
@@ -66,6 +67,7 @@ impl Default for HostConfig {
             password: None,
             max_players: 8,
             bind_addr: "0.0.0.0:0".parse().unwrap(),
+            subnet_prefix: DEFAULT_SUBNET_PREFIX,
             enable_stun: true,
             enable_upnp: true,
         }
@@ -129,6 +131,10 @@ impl HostHandle {
 
     pub fn virtual_ip(&self) -> Ipv4Addr {
         self.host_ip
+    }
+
+    pub fn subnet_mask(&self) -> Ipv4Addr {
+        DEFAULT_SUBNET_MASK
     }
 
     pub fn endpoints(&self) -> Vec<SocketAddr> {
@@ -342,8 +348,8 @@ impl HostHub {
         let host_ed25519_pub = identity.verifying_key_bytes();
         let lobby_id = config.lobby_id.clone();
         let allocator = SubnetAllocator::new(
-            DEFAULT_SUBNET_PREFIX[0],
-            DEFAULT_SUBNET_PREFIX[1],
+            config.subnet_prefix[0],
+            config.subnet_prefix[1],
             config.max_players,
         );
         let host_ip = allocator.host_ip();
@@ -479,7 +485,12 @@ impl HubState {
     }
 
     fn subnet_net(&self) -> Ipv4Addr {
-        Ipv4Addr::new(DEFAULT_SUBNET_PREFIX[0], DEFAULT_SUBNET_PREFIX[1], 0, 0)
+        Ipv4Addr::new(
+            self.config.subnet_prefix[0],
+            self.config.subnet_prefix[1],
+            0,
+            0,
+        )
     }
 
     async fn handle_udp(&mut self, packet: &[u8], remote_addr: SocketAddr) {

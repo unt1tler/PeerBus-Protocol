@@ -11,7 +11,7 @@ use crate::{
 use peerbus_proto::{
     crypto::{compute_password_proof, hash_lobby_password, EphemeralKeypair, SessionKeys},
     identity::{verify_peer_signature, PeerIdentity},
-    lobby::{ConnectedPeerInfo, LobbyInfo, DEFAULT_SUBNET_MASK, DEFAULT_SUBNET_PREFIX},
+    lobby::{ConnectedPeerInfo, LobbyInfo},
     packet::{
         is_lan_broadcast_or_multicast, parse_ipv4_endpoints, FrameHeader, FrameKind, HEADER_LEN,
         VIRTUAL_MTU,
@@ -72,6 +72,7 @@ pub struct GuestHandle {
     assigned_slot: u16,
     assigned_ip: Ipv4Addr,
     host_ip: Ipv4Addr,
+    subnet_mask: Ipv4Addr,
     connected: Arc<AtomicBool>,
     snapshot: Arc<RwLock<GuestSnapshot>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -89,6 +90,10 @@ impl GuestHandle {
 
     pub fn host_ip(&self) -> Ipv4Addr {
         self.host_ip
+    }
+
+    pub fn subnet_mask(&self) -> Ipv4Addr {
+        self.subnet_mask
     }
 
     pub fn is_connected(&self) -> bool {
@@ -268,6 +273,7 @@ impl GuestNode {
         let assigned_slot = ack.assigned_slot;
         let assigned_ip = ack.assigned_ip;
         let host_ip = ack.host_ip;
+        let subnet_mask = ack.subnet_mask;
 
         let connected = Arc::new(AtomicBool::new(true));
         let snapshot = Arc::new(RwLock::new(GuestSnapshot {
@@ -283,6 +289,7 @@ impl GuestNode {
             host_addr,
             assigned_slot,
             assigned_ip,
+            subnet_mask,
             session_keys,
             tun,
             connected.clone(),
@@ -294,6 +301,7 @@ impl GuestNode {
             assigned_slot,
             assigned_ip,
             host_ip,
+            subnet_mask,
             connected,
             snapshot,
             shutdown_tx: Some(shutdown_tx),
@@ -328,13 +336,14 @@ async fn run_guest(
     mut host_addr: SocketAddr,
     slot: u16,
     assigned_ip: Ipv4Addr,
+    subnet_mask: Ipv4Addr,
     mut keys: SessionKeys,
     mut tun: TunIO,
     connected: Arc<AtomicBool>,
     snapshot: Arc<RwLock<GuestSnapshot>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let subnet_net = Ipv4Addr::new(DEFAULT_SUBNET_PREFIX[0], DEFAULT_SUBNET_PREFIX[1], 0, 0);
+    let subnet_net = Ipv4Addr::from(u32::from(assigned_ip) & u32::from(subnet_mask));
     let mut recv_buf = vec![0u8; 32768];
     let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -411,7 +420,7 @@ async fn run_guest(
                 if src != assigned_ip {
                     continue;
                 }
-                let kind = if is_lan_broadcast_or_multicast(dst, subnet_net, DEFAULT_SUBNET_MASK) {
+                let kind = if is_lan_broadcast_or_multicast(dst, subnet_net, subnet_mask) {
                     FrameKind::BroadcastIp
                 } else {
                     FrameKind::UnicastIp
