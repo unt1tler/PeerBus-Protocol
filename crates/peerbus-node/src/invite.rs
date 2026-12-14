@@ -33,10 +33,11 @@ impl InviteTicket {
     }
 
     pub fn decode(raw: &str) -> NodeResult<Self> {
-        let trimmed = raw.trim();
-        let encoded = trimmed
+        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let encoded = compact
             .strip_prefix(INVITE_PREFIX)
-            .ok_or(NodeError::Invite("expected pb1: prefix"))?;
+            .ok_or(NodeError::Invite("expected pb1: prefix"))?
+            .trim_end_matches('=');
         let bytes = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| NodeError::Invite("invalid base64url payload"))?;
@@ -72,6 +73,13 @@ mod tests {
         assert!(encoded.starts_with(INVITE_PREFIX));
         let decoded = InviteTicket::decode(&format!("  {encoded}\n")).unwrap();
         assert_eq!(decoded, ticket);
+
+        let wrapped = format!(
+            "{}\n  {}",
+            &encoded[..24],
+            &encoded[24..].chars().collect::<String>()
+        );
+        assert_eq!(InviteTicket::decode(&wrapped).unwrap(), ticket);
     }
 
     #[test]
