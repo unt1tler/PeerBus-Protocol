@@ -44,8 +44,11 @@ pub fn loopback_nic(capacity: usize) -> (TunIO, AppNicHandle) {
 pub mod windows {
     use crate::error::{NodeError, NodeResult};
     use std::net::Ipv4Addr;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use tokio::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub async fn configure_interface_ipv4(
         interface_name: &str,
@@ -80,6 +83,7 @@ pub mod windows {
         let program = exe_path.to_string_lossy();
         let port_str = port.to_string();
         let _ = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
                 "firewall",
@@ -91,6 +95,7 @@ pub mod windows {
             .await;
 
         let output = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
                 "firewall",
@@ -118,8 +123,10 @@ pub mod windows {
         Ok(())
     }
 
-    pub fn allow_virtual_subnet_firewall(rule_name: &str, subnet_cidr: &str) -> NodeResult<()> {
+    pub fn allow_firewall_udp_program(rule_name: &str, exe_path: &Path) -> NodeResult<()> {
+        let program = exe_path.to_string_lossy();
         let _ = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
                 "firewall",
@@ -130,6 +137,46 @@ pub mod windows {
             .output();
 
         let output = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
+                &format!("program={program}"),
+                "profile=any",
+                "enable=yes",
+            ])
+            .output()?;
+        if !output.status.success() {
+            let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(NodeError::Adapter(if msg.is_empty() {
+                format!("firewall rule failed with {}", output.status)
+            } else {
+                msg
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn allow_virtual_subnet_firewall(rule_name: &str, subnet_cidr: &str) -> NodeResult<()> {
+        let _ = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule_name}"),
+            ])
+            .output();
+
+        let output = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
                 "firewall",

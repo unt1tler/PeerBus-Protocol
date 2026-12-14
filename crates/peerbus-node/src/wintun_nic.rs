@@ -137,6 +137,12 @@ impl WintunNic {
                 "PeerBus Virtual Subnet",
                 &subnet_cidr,
             );
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = crate::tun::windows::allow_firewall_udp_program(
+                    "PeerBus P2P UDP",
+                    &exe,
+                );
+            }
         }
 
         let session = Arc::new(

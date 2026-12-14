@@ -1,7 +1,11 @@
 use crate::{
     error::{NodeError, NodeResult},
     invite::InviteTicket,
-    nat::{detect_local_endpoints, discover_public_addr_via_stun, NatReport, UpnpLease},
+    nat::{
+        detect_local_endpoints, discover_public_addr_via_stun, parse_stun_binding_response,
+        send_stun_probe_requests, NatReport, UpnpLease,
+    },
+    relay::{spawn_host_relay, HostRelayEvent, HostRelayOut, PUNCH_MARKER},
     tun::TunIO,
     wire::{
         HandshakeAckPayload, HandshakeChallengePayload, HandshakeHelloPayload,
@@ -27,7 +31,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, RwLock as StdRwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -54,6 +58,7 @@ pub struct HostConfig {
     pub subnet_prefix: [u8; 2],
     pub enable_stun: bool,
     pub enable_upnp: bool,
+    pub relay_ws_url: Option<String>,
 }
 
 impl Default for HostConfig {
@@ -70,6 +75,7 @@ impl Default for HostConfig {
             subnet_prefix: DEFAULT_SUBNET_PREFIX,
             enable_stun: true,
             enable_upnp: true,
+            relay_ws_url: None,
         }
     }
 }
@@ -98,12 +104,24 @@ struct PendingChallenge {
     created_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PeerTransport {
+    Udp(SocketAddr),
+    Relay(u32),
+}
+
+struct PendingPunchProbe {
+    conn_id: u32,
+    txn_ids: Vec<[u8; 12]>,
+    deadline: tokio::time::Instant,
+}
+
 struct ConnectedSession {
     peer_id: PeerId,
     display_name: String,
     slot: u16,
     virtual_ip: Ipv4Addr,
-    remote_addr: SocketAddr,
+    remote_addr: PeerTransport,
     keys: SessionKeys,
     nat_path: NatPathKind,
     ping_ms: Option<u32>,
@@ -116,7 +134,7 @@ struct ConnectedSession {
 pub struct HostHandle {
     cmd_tx: mpsc::Sender<HostCommand>,
     local_addr: SocketAddr,
-    nat_report: NatReport,
+    nat_report: Arc<StdRwLock<NatReport>>,
     host_peer_id: PeerId,
     host_ed25519_pub: [u8; 32],
     lobby_id: String,
@@ -138,7 +156,7 @@ impl HostHandle {
     }
 
     pub fn endpoints(&self) -> Vec<SocketAddr> {
-        let mut list = self.nat_report.collect_endpoints();
+        let mut list = self.nat_report.read().unwrap().collect_endpoints();
         if !self.local_addr.ip().is_unspecified() && !list.contains(&self.local_addr) {
             list.push(self.local_addr);
         }
@@ -343,6 +361,24 @@ impl HostHub {
             stun_addr,
             local_addrs,
         };
+        let nat_path_hint = if nat_report.upnp_addr.is_some() {
+            NatPathKind::DirectUpnp
+        } else if nat_report.stun_addr.is_some() {
+            NatPathKind::DirectPunch
+        } else {
+            NatPathKind::HostLocal
+        };
+        let shared_nat = Arc::new(StdRwLock::new(nat_report));
+
+        let (relay_evt_tx, relay_evt_rx) = mpsc::channel(256);
+        let relay_out_tx = if let Some(ws_url) = config.relay_ws_url.clone().filter(|u| !u.trim().is_empty()) {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let tx = spawn_host_relay(ws_url, relay_evt_tx, Some(ready_tx));
+            let _ = tokio::time::timeout(Duration::from_millis(900), ready_rx).await;
+            Some(tx)
+        } else {
+            None
+        };
 
         let host_peer_id = identity.peer_id.clone();
         let host_ed25519_pub = identity.verifying_key_bytes();
@@ -363,13 +399,10 @@ impl HostHub {
             allocator,
             sock: sock.clone(),
             tun,
-            nat_path_hint: if nat_report.upnp_addr.is_some() {
-                NatPathKind::DirectUpnp
-            } else if nat_report.stun_addr.is_some() {
-                NatPathKind::DirectPunch
-            } else {
-                NatPathKind::HostLocal
-            },
+            local_addr,
+            nat_report: shared_nat.clone(),
+            relay_out_tx,
+            nat_path_hint,
             peers_by_slot: HashMap::new(),
             slot_by_peer_id: HashMap::new(),
             slot_by_ip: HashMap::new(),
@@ -378,12 +411,12 @@ impl HostHub {
             recent_acks: HashMap::new(),
         };
 
-        let task = tokio::spawn(run_hub(state, cmd_rx, upnp_lease));
+        let task = tokio::spawn(run_hub(state, cmd_rx, relay_evt_rx, upnp_lease));
 
         Ok(HostHandle {
             cmd_tx,
             local_addr,
-            nat_report,
+            nat_report: shared_nat,
             host_peer_id,
             host_ed25519_pub,
             lobby_id,
@@ -401,11 +434,14 @@ struct HubState {
     allocator: SubnetAllocator,
     sock: Arc<UdpSocket>,
     tun: TunIO,
+    local_addr: SocketAddr,
+    nat_report: Arc<StdRwLock<NatReport>>,
+    relay_out_tx: Option<mpsc::Sender<HostRelayOut>>,
     nat_path_hint: NatPathKind,
     peers_by_slot: HashMap<u16, ConnectedSession>,
     slot_by_peer_id: HashMap<PeerId, u16>,
     slot_by_ip: HashMap<Ipv4Addr, u16>,
-    slot_by_addr: HashMap<SocketAddr, u16>,
+    slot_by_addr: HashMap<PeerTransport, u16>,
     pending_challenges: HashMap<[u8; 32], PendingChallenge>,
     recent_acks: HashMap<[u8; 32], (Vec<u8>, Instant)>,
 }
@@ -493,7 +529,7 @@ impl HubState {
         )
     }
 
-    async fn handle_udp(&mut self, packet: &[u8], remote_addr: SocketAddr) {
+    async fn handle_inbound(&mut self, packet: &[u8], remote_addr: PeerTransport) {
         let Ok(header) = FrameHeader::decode(packet) else {
             return;
         };
@@ -519,7 +555,26 @@ impl HubState {
         }
     }
 
-    async fn handle_hello(&mut self, payload: &[u8], remote_addr: SocketAddr) {
+    fn collect_endpoints(&self) -> Vec<SocketAddr> {
+        let mut list = self.nat_report.read().unwrap().collect_endpoints();
+        if !self.local_addr.ip().is_unspecified() && !list.contains(&self.local_addr) {
+            list.push(self.local_addr);
+        }
+        list
+    }
+
+    async fn emit_punch_ack(&self, conn_id: u32) {
+        if let Some(ref tx) = self.relay_out_tx {
+            let _ = tx
+                .send(HostRelayOut::PunchAck {
+                    conn_id,
+                    host_endpoints: self.collect_endpoints(),
+                })
+                .await;
+        }
+    }
+
+    async fn handle_hello(&mut self, payload: &[u8], remote_addr: PeerTransport) {
         let Ok(hello) = serde_json::from_slice::<HandshakeHelloPayload>(payload) else {
             return;
         };
@@ -584,11 +639,17 @@ impl HubState {
             },
         );
 
-        let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeChallenge, &challenge)
-            .await;
+        let _ = send_cleartext_json(
+            &self.sock,
+            self.relay_out_tx.as_ref(),
+            remote_addr,
+            FrameKind::HandshakeChallenge,
+            &challenge,
+        )
+        .await;
     }
 
-    async fn handle_init(&mut self, payload: &[u8], remote_addr: SocketAddr) {
+    async fn handle_init(&mut self, payload: &[u8], remote_addr: PeerTransport) {
         let Ok(init) = serde_json::from_slice::<HandshakeInitPayload>(payload) else {
             return;
         };
@@ -611,7 +672,13 @@ impl HubState {
         let Some(pending) = self.pending_challenges.remove(&init.cookie) else {
             if let Some((cached_ack, created)) = self.recent_acks.get(&init.cookie) {
                 if created.elapsed() < CHALLENGE_TTL {
-                    let _ = self.sock.send_to(cached_ack, remote_addr).await;
+                    let _ = send_raw_bytes(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        remote_addr,
+                        cached_ack,
+                    )
+                    .await;
                 }
             }
             return;
@@ -638,8 +705,14 @@ impl HubState {
 
         if let Err(ProtoError::AccessDenied(reason)) = check_res {
             let reject = HandshakeRejectPayload { reason };
-            let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeReject, &reject)
-                .await;
+            let _ = send_cleartext_json(
+                &self.sock,
+                self.relay_out_tx.as_ref(),
+                remote_addr,
+                FrameKind::HandshakeReject,
+                &reject,
+            )
+            .await;
             return;
         } else if check_res.is_err() {
             return;
@@ -657,20 +730,31 @@ impl HubState {
             let reject = HandshakeRejectPayload {
                 reason: peerbus_proto::lobby::JoinRejection::LobbyFull,
             };
-            let _ = send_cleartext_json(&self.sock, remote_addr, FrameKind::HandshakeReject, &reject)
-                .await;
+            let _ = send_cleartext_json(
+                &self.sock,
+                self.relay_out_tx.as_ref(),
+                remote_addr,
+                FrameKind::HandshakeReject,
+                &reject,
+            )
+            .await;
             return;
         };
 
         let keys = pending
             .keypair
             .derive_session(&init.x25519_pub, &self.config.lobby_id, false);
-        let nat_path = if remote_addr.ip().is_loopback() {
-            NatPathKind::HostLocal
-        } else if remote_addr.is_ipv6() {
-            NatPathKind::DirectIpv6
-        } else {
-            self.nat_path_hint
+        let nat_path = match remote_addr {
+            PeerTransport::Relay(_) => NatPathKind::ManualRelay,
+            PeerTransport::Udp(addr) => {
+                if addr.ip().is_loopback() {
+                    NatPathKind::HostLocal
+                } else if addr.is_ipv6() {
+                    NatPathKind::DirectIpv6
+                } else {
+                    self.nat_path_hint
+                }
+            }
         };
 
         let session = ConnectedSession {
@@ -707,7 +791,13 @@ impl HubState {
             if let Some(session) = self.peers_by_slot.get_mut(&slot) {
                 if let Ok(wire_pkt) = build_encrypted_packet(session, FrameKind::HandshakeAck, &bytes)
                 {
-                    let _ = self.sock.send_to(&wire_pkt, session.remote_addr).await;
+                    let _ = send_raw_bytes(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        session.remote_addr,
+                        &wire_pkt,
+                    )
+                    .await;
                     if self.recent_acks.len() >= MAX_PENDING_CHALLENGES {
                         let now = Instant::now();
                         self.recent_acks
@@ -728,7 +818,7 @@ impl HubState {
         header: FrameHeader,
         aad: &[u8],
         ciphertext: &[u8],
-        remote_addr: SocketAddr,
+        remote_addr: PeerTransport,
     ) {
         let Some(session) = self.peers_by_slot.get_mut(&header.peer_slot) else {
             return;
@@ -740,6 +830,9 @@ impl HubState {
             self.slot_by_addr.remove(&session.remote_addr);
             session.remote_addr = remote_addr;
             self.slot_by_addr.insert(remote_addr, header.peer_slot);
+            if matches!(remote_addr, PeerTransport::Udp(_)) {
+                session.nat_path = self.nat_path_hint;
+            }
         }
         session.last_seen = Instant::now();
         session.rx_bytes = session.rx_bytes.saturating_add(plaintext.len() as u64);
@@ -758,7 +851,14 @@ impl HubState {
                     };
                     if let Ok(bytes) = serde_json::to_vec(&pong) {
                         if let Some(sess) = self.peers_by_slot.get_mut(&header.peer_slot) {
-                            let _ = send_encrypted(&self.sock, sess, FrameKind::Pong, &bytes).await;
+                            let _ = send_encrypted(
+                                &self.sock,
+                                self.relay_out_tx.as_ref(),
+                                sess,
+                                FrameKind::Pong,
+                                &bytes,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -791,6 +891,7 @@ impl HubState {
                         if let Some(dst_sess) = self.peers_by_slot.get_mut(&dst_slot) {
                             let _ = send_encrypted(
                                 &self.sock,
+                                self.relay_out_tx.as_ref(),
                                 dst_sess,
                                 FrameKind::UnicastIp,
                                 &plaintext,
@@ -828,7 +929,14 @@ impl HubState {
             .collect();
         for slot in targets {
             if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                let _ = send_encrypted(&self.sock, sess, FrameKind::BroadcastIp, packet).await;
+                let _ = send_encrypted(
+                    &self.sock,
+                    self.relay_out_tx.as_ref(),
+                    sess,
+                    FrameKind::BroadcastIp,
+                    packet,
+                )
+                .await;
             }
         }
     }
@@ -847,12 +955,26 @@ impl HubState {
             let targets: Vec<u16> = self.peers_by_slot.keys().copied().collect();
             for slot in targets {
                 if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                    let _ = send_encrypted(&self.sock, sess, FrameKind::BroadcastIp, &packet).await;
+                    let _ = send_encrypted(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        sess,
+                        FrameKind::BroadcastIp,
+                        &packet,
+                    )
+                    .await;
                 }
             }
         } else if let Some(&dst_slot) = self.slot_by_ip.get(&dst) {
             if let Some(sess) = self.peers_by_slot.get_mut(&dst_slot) {
-                let _ = send_encrypted(&self.sock, sess, FrameKind::UnicastIp, &packet).await;
+                let _ = send_encrypted(
+                    &self.sock,
+                    self.relay_out_tx.as_ref(),
+                    sess,
+                    FrameKind::UnicastIp,
+                    &packet,
+                )
+                .await;
             }
         }
     }
@@ -870,7 +992,14 @@ impl HubState {
                     reason: msg.to_owned(),
                 };
                 if let Ok(bytes) = serde_json::to_vec(&payload) {
-                    let _ = send_encrypted(&self.sock, &mut sess, FrameKind::Kicked, &bytes).await;
+                    let _ = send_encrypted(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        &mut sess,
+                        FrameKind::Kicked,
+                        &bytes,
+                    )
+                    .await;
                 }
             }
             self.broadcast_directory_except(None).await;
@@ -895,7 +1024,14 @@ impl HubState {
             .collect();
         for slot in targets {
             if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                let _ = send_encrypted(&self.sock, sess, FrameKind::PeerDirectory, &bytes).await;
+                let _ = send_encrypted(
+                    &self.sock,
+                    self.relay_out_tx.as_ref(),
+                    sess,
+                    FrameKind::PeerDirectory,
+                    &bytes,
+                )
+                .await;
             }
         }
     }
@@ -924,7 +1060,14 @@ impl HubState {
             let slots: Vec<u16> = self.peers_by_slot.keys().copied().collect();
             for slot in slots {
                 if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                    let _ = send_encrypted(&self.sock, sess, FrameKind::Ping, &bytes).await;
+                    let _ = send_encrypted(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        sess,
+                        FrameKind::Ping,
+                        &bytes,
+                    )
+                    .await;
                 }
             }
         }
@@ -934,17 +1077,89 @@ impl HubState {
 async fn run_hub(
     mut state: HubState,
     mut cmd_rx: mpsc::Receiver<HostCommand>,
+    mut relay_evt_rx: mpsc::Receiver<HostRelayEvent>,
     upnp_lease: Option<UpnpLease>,
 ) {
     let mut recv_buf = vec![0u8; 32768];
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending_punch: Option<PendingPunchProbe> = None;
 
     loop {
+        let punch_wait = async {
+            if let Some(ref p) = pending_punch {
+                tokio::time::sleep_until(p.deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
         tokio::select! {
             udp_res = state.sock.recv_from(&mut recv_buf) => {
                 if let Ok((len, addr)) = udp_res {
-                    state.handle_udp(&recv_buf[..len], addr).await;
+                    let pkt = &recv_buf[..len];
+                    if len >= 20 && pkt[4..8] == 0x2112_A442u32.to_be_bytes() {
+                        if let Some(ref probe) = pending_punch {
+                            if let Some(mapped) = probe
+                                .txn_ids
+                                .iter()
+                                .find_map(|txn| parse_stun_binding_response(pkt, txn))
+                            {
+                                state.nat_report.write().unwrap().stun_addr = Some(mapped);
+                                let conn_id = probe.conn_id;
+                                pending_punch = None;
+                                state.emit_punch_ack(conn_id).await;
+                                continue;
+                            }
+                        }
+                    }
+                    state.handle_inbound(pkt, PeerTransport::Udp(addr)).await;
+                }
+            }
+            relay_evt = relay_evt_rx.recv() => {
+                if let Some(evt) = relay_evt {
+                    match evt {
+                        HostRelayEvent::Punch { conn_id, endpoints } => {
+                            for ep in endpoints {
+                                if ep.is_ipv4() == state.local_addr.is_ipv4() {
+                                    let _ = state.sock.send_to(PUNCH_MARKER, ep).await;
+                                }
+                            }
+                            let has_upnp = state.nat_report.read().unwrap().upnp_addr.is_some();
+                            if state.config.enable_stun && state.local_addr.is_ipv4() && !has_upnp {
+                                if let Some(prev) = pending_punch.take() {
+                                    state.emit_punch_ack(prev.conn_id).await;
+                                }
+                                let txns = send_stun_probe_requests(&state.sock).await;
+                                if txns.is_empty() {
+                                    state.emit_punch_ack(conn_id).await;
+                                } else {
+                                    pending_punch = Some(PendingPunchProbe {
+                                        conn_id,
+                                        txn_ids: txns,
+                                        deadline: tokio::time::Instant::now() + Duration::from_millis(250),
+                                    });
+                                }
+                            } else {
+                                state.emit_punch_ack(conn_id).await;
+                            }
+                        }
+                        HostRelayEvent::Packet { conn_id, bytes } => {
+                            state.handle_inbound(&bytes, PeerTransport::Relay(conn_id)).await;
+                        }
+                        HostRelayEvent::GuestClosed { conn_id } => {
+                            if let Some(&slot) = state.slot_by_addr.get(&PeerTransport::Relay(conn_id)) {
+                                if let Some(pid) = state.peers_by_slot.get(&slot).map(|s| s.peer_id.clone()) {
+                                    state.disconnect_peer(&pid, None).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ = punch_wait => {
+                if let Some(probe) = pending_punch.take() {
+                    state.emit_punch_ack(probe.conn_id).await;
                 }
             }
             tun_pkt = state.tun.rx_from_os.recv() => {
@@ -1021,6 +1236,7 @@ async fn run_hub(
                         for pid in online {
                             state.disconnect_peer(&pid, Some("host closed lobby")).await;
                         }
+                        drop(state.relay_out_tx.take());
                         let _ = reply.send(());
                         break;
                     }
@@ -1037,9 +1253,34 @@ async fn run_hub(
     }
 }
 
+async fn send_raw_bytes(
+    sock: &UdpSocket,
+    relay_tx: Option<&mpsc::Sender<HostRelayOut>>,
+    addr: PeerTransport,
+    pkt: &[u8],
+) -> NodeResult<()> {
+    match addr {
+        PeerTransport::Udp(udp) => {
+            sock.send_to(pkt, udp).await?;
+        }
+        PeerTransport::Relay(conn_id) => {
+            if let Some(tx) = relay_tx {
+                let _ = tx
+                    .send(HostRelayOut::Packet {
+                        conn_id,
+                        bytes: pkt.to_vec(),
+                    })
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn send_cleartext_json<T: Serialize>(
     sock: &UdpSocket,
-    addr: SocketAddr,
+    relay_tx: Option<&mpsc::Sender<HostRelayOut>>,
+    addr: PeerTransport,
     kind: FrameKind,
     payload: &T,
 ) -> NodeResult<()> {
@@ -1053,19 +1294,18 @@ async fn send_cleartext_json<T: Serialize>(
     let mut pkt = Vec::with_capacity(HEADER_LEN + body.len());
     pkt.extend_from_slice(&header.encode());
     pkt.extend_from_slice(&body);
-    sock.send_to(&pkt, addr).await?;
-    Ok(())
+    send_raw_bytes(sock, relay_tx, addr, &pkt).await
 }
 
 async fn send_encrypted(
     sock: &UdpSocket,
+    relay_tx: Option<&mpsc::Sender<HostRelayOut>>,
     session: &mut ConnectedSession,
     kind: FrameKind,
     plaintext: &[u8],
 ) -> NodeResult<()> {
     let pkt = build_encrypted_packet(session, kind, plaintext)?;
-    sock.send_to(&pkt, session.remote_addr).await?;
-    Ok(())
+    send_raw_bytes(sock, relay_tx, session.remote_addr, &pkt).await
 }
 
 fn build_encrypted_packet(

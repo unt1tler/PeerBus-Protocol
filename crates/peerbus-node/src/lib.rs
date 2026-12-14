@@ -3,6 +3,7 @@ pub mod guest;
 pub mod hub;
 pub mod invite;
 pub mod nat;
+pub mod relay;
 pub mod tun;
 #[cfg(windows)]
 pub mod wintun_nic;
@@ -40,6 +41,7 @@ mod tests {
             subnet_prefix: [100, 88],
             enable_stun: false,
             enable_upnp: false,
+            relay_ws_url: None,
         }
     }
 
@@ -1054,5 +1056,226 @@ mod tests {
         guest_b.disconnect().await;
         host_a.shutdown().await;
         host_b.shutdown().await;
+    }
+
+    async fn spawn_mock_relay_server(hide_punch_ack: bool) -> (String, tokio::task::JoinHandle<()>) {
+        use std::collections::HashMap;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_base = format!("ws://{addr}");
+
+        let task = tokio::spawn(async move {
+            let mut host_tx_opt: Option<tokio::sync::mpsc::UnboundedSender<Message>> = None;
+            let mut guests: HashMap<u32, tokio::sync::mpsc::UnboundedSender<Message>> = HashMap::new();
+            let (hub_evt_tx, mut hub_evt_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Message)>();
+            let mut next_id = 1u32;
+
+            loop {
+                tokio::select! {
+                    Ok((stream, _)) = listener.accept() => {
+                        let mut role = String::from("guest");
+                        let ws = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                                if let Some(q) = req.uri().query() {
+                                    if q.contains("role=host") {
+                                        role = "host".into();
+                                    }
+                                }
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        .unwrap();
+
+                        let conn_id = if role == "host" { 0 } else { let id = next_id; next_id += 1; id };
+                        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+                        if conn_id == 0 {
+                            host_tx_opt = Some(out_tx);
+                        } else {
+                            guests.insert(conn_id, out_tx);
+                        }
+
+                        let evt_tx = hub_evt_tx.clone();
+                        let (mut sink, mut rx) = ws.split();
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    Some(out) = out_rx.recv() => {
+                                        if sink.send(out).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    msg = rx.next() => {
+                                        let Some(Ok(m)) = msg else { break; };
+                                        let _ = evt_tx.send((conn_id, m));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Some((cid, msg)) = hub_evt_rx.recv() => {
+                        if cid == 0 {
+                            match msg {
+                                Message::Text(txt) => {
+                                    if let Ok(mut ctrl) = serde_json::from_str::<relay::RelayControlMsg>(&txt) {
+                                        if let relay::RelayControlMsg::PunchAck { conn_id: Some(gid), ref mut host_endpoints } = ctrl {
+                                            if hide_punch_ack {
+                                                host_endpoints.clear();
+                                            }
+                                            if let Some(gtx) = guests.get(&gid) {
+                                                let fwd = relay::RelayControlMsg::PunchAck {
+                                                    conn_id: None,
+                                                    host_endpoints: std::mem::take(host_endpoints),
+                                                };
+                                                let _ = gtx.send(Message::Text(serde_json::to_string(&fwd).unwrap().into()));
+                                            }
+                                        }
+                                    }
+                                }
+                                Message::Binary(bin) => {
+                                    if let Some((gid, payload)) = relay::decode_host_relay_frame(&bin) {
+                                        if let Some(gtx) = guests.get(&gid) {
+                                            let _ = gtx.send(Message::Binary(payload.to_vec().into()));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let Some(ref htx) = host_tx_opt {
+                            match msg {
+                                Message::Text(txt) => {
+                                    if let Ok(relay::RelayControlMsg::Punch { peer_id, endpoints, .. }) =
+                                        serde_json::from_str::<relay::RelayControlMsg>(&txt)
+                                    {
+                                        let fwd = relay::RelayControlMsg::Punch {
+                                            conn_id: Some(cid),
+                                            peer_id,
+                                            endpoints,
+                                        };
+                                        let _ = htx.send(Message::Text(serde_json::to_string(&fwd).unwrap().into()));
+                                    }
+                                }
+                                Message::Binary(bin) => {
+                                    let _ = htx.send(Message::Binary(
+                                        relay::encode_host_relay_frame(cid, &bin).into(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (ws_base, task)
+    }
+
+    #[tokio::test]
+    async fn relay_fallback_when_udp_blocked_routes_encrypted_lan_packets() {
+        let (ws_base, srv_task) = spawn_mock_relay_server(true).await;
+
+        let host_id = PeerIdentity::generate("HostRelay");
+        let guest_id = PeerIdentity::generate("GuestRelay");
+        let (host_tun, mut host_nic) = loopback_nic(64);
+        let (guest_tun, mut guest_nic) = loopback_nic(64);
+
+        let mut cfg = test_host_config(Some("relaypw"));
+        cfg.relay_ws_url = Some(format!("{ws_base}/?role=host"));
+
+        let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
+        let mut ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+        // Force guest UDP to fail against an unreachable discard endpoint so relay fallback runs.
+        ticket.endpoints = vec!["127.0.0.1:9".parse().unwrap()];
+
+        let g_cfg = GuestConfig::from_invite(ticket, Some("relaypw".into()))
+            .with_relay_ws_url(format!("{ws_base}/?role=guest"));
+        let guest = GuestNode::connect(guest_id, g_cfg, guest_tun).await.unwrap();
+        assert_eq!(guest.assigned_ip(), Ipv4Addr::new(100, 88, 0, 2));
+
+        let peers = host.connected_peers().await.unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[1].nat_path, peerbus_proto::lobby::NatPathKind::ManualRelay);
+
+        let pkt = build_test_ipv4_udp_packet(
+            guest.assigned_ip(),
+            host.virtual_ip(),
+            27015,
+            27015,
+            b"via-encrypted-relay",
+        );
+        guest_nic.send_packet(pkt.clone()).await.unwrap();
+        let rx_host = tokio::time::timeout(Duration::from_secs(2), host_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_host, pkt);
+
+        let bcast = build_test_ipv4_udp_packet(
+            host.virtual_ip(),
+            Ipv4Addr::new(100, 88, 0, 255),
+            27016,
+            27016,
+            b"host-broadcast-relay",
+        );
+        host_nic.send_packet(bcast.clone()).await.unwrap();
+        let rx_guest = tokio::time::timeout(Duration::from_secs(2), guest_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_guest, bcast);
+
+        guest.disconnect().await;
+        host.shutdown().await;
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn signaling_punch_ack_delivers_live_udp_endpoint_and_keeps_direct_udp() {
+        let (ws_base, srv_task) = spawn_mock_relay_server(false).await;
+
+        let host_id = PeerIdentity::generate("HostPunch");
+        let guest_id = PeerIdentity::generate("GuestPunch");
+        let (host_tun, mut host_nic) = loopback_nic(64);
+        let (guest_tun, mut guest_nic) = loopback_nic(64);
+
+        let mut cfg = test_host_config(None);
+        cfg.relay_ws_url = Some(format!("{ws_base}/?role=host"));
+
+        let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
+        let mut ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
+        // Simulate stale ticket endpoints; PunchAck must supply the real host UDP socket.
+        ticket.endpoints = vec!["127.0.0.1:9".parse().unwrap()];
+
+        let g_cfg = GuestConfig::from_invite(ticket, None)
+            .with_relay_ws_url(format!("{ws_base}/?role=guest"));
+        let guest = GuestNode::connect(guest_id, g_cfg, guest_tun).await.unwrap();
+
+        let peers = host.connected_peers().await.unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[1].nat_path, peerbus_proto::lobby::NatPathKind::HostLocal);
+
+        let pkt = build_test_ipv4_udp_packet(
+            guest.assigned_ip(),
+            host.virtual_ip(),
+            28000,
+            28001,
+            b"direct-udp-after-punch-ack",
+        );
+        guest_nic.send_packet(pkt.clone()).await.unwrap();
+        let rx_host = tokio::time::timeout(Duration::from_secs(2), host_nic.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_host, pkt);
+
+        let _ = guest_nic.recv_packet();
+        guest.disconnect().await;
+        host.shutdown().await;
+        srv_task.abort();
     }
 }

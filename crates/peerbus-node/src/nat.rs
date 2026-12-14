@@ -140,6 +140,25 @@ pub async fn discover_public_addr_via_stun(
     None
 }
 
+pub async fn send_stun_probe_requests(sock: &UdpSocket) -> Vec<[u8; 12]> {
+    let mut txns = Vec::new();
+    for server in DEFAULT_STUN_SERVERS.iter().take(2) {
+        let Ok(mut resolved) = tokio::net::lookup_host(server).await else {
+            continue;
+        };
+        let Some(target) = resolved.find(|addr| addr.is_ipv4()) else {
+            continue;
+        };
+        let mut txn_id = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut txn_id);
+        let req = build_stun_binding_request(&txn_id);
+        if sock.send_to(&req, target).await.is_ok() {
+            txns.push(txn_id);
+        }
+    }
+    txns
+}
+
 async fn probe_stun_server(
     sock: &UdpSocket,
     server: SocketAddr,
