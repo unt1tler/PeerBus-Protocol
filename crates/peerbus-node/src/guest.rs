@@ -168,21 +168,23 @@ impl GuestNode {
                 if rem.is_zero() {
                     break;
                 }
-                let Ok(Ok((len, from))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await
-                else {
-                    break;
-                };
-                if let Ok(hdr) = FrameHeader::decode(&buf[..len]) {
-                    if hdr.kind == FrameKind::HandshakeChallenge {
-                        if let Ok(ch) = serde_json::from_slice::<HandshakeChallengePayload>(
-                            &buf[HEADER_LEN..len],
-                        ) {
-                            if verify_challenge(&ch, &config.ticket) {
-                                challenge_opt = Some((ch, from));
-                                break 'attempts;
+                match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((len, from))) => {
+                        if let Ok(hdr) = FrameHeader::decode(&buf[..len]) {
+                            if hdr.kind == FrameKind::HandshakeChallenge {
+                                if let Ok(ch) = serde_json::from_slice::<HandshakeChallengePayload>(
+                                    &buf[HEADER_LEN..len],
+                                ) {
+                                    if verify_challenge(&ch, &config.ticket) {
+                                        challenge_opt = Some((ch, from));
+                                        break 'attempts;
+                                    }
+                                }
                             }
                         }
                     }
+                    Ok(Err(_)) => continue,
+                    Err(_) => break,
                 }
             }
         }
@@ -231,37 +233,43 @@ impl GuestNode {
                 if rem.is_zero() {
                     break;
                 }
-                let Ok(Ok((len, from))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await
-                else {
-                    break;
-                };
-                let Ok(hdr) = FrameHeader::decode(&buf[..len]) else {
-                    continue;
-                };
-                match hdr.kind {
-                    FrameKind::HandshakeReject => {
-                        if from == host_addr {
-                            if let Ok(rej) =
-                                serde_json::from_slice::<HandshakeRejectPayload>(&buf[HEADER_LEN..len])
-                            {
-                                return Err(NodeError::HandshakeRejected(rej.reason));
+                match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((len, from))) => {
+                        let Ok(hdr) = FrameHeader::decode(&buf[..len]) else {
+                            continue;
+                        };
+                        match hdr.kind {
+                            FrameKind::HandshakeReject => {
+                                if from == host_addr {
+                                    if let Ok(rej) =
+                                        serde_json::from_slice::<HandshakeRejectPayload>(
+                                            &buf[HEADER_LEN..len],
+                                        )
+                                    {
+                                        return Err(NodeError::HandshakeRejected(rej.reason));
+                                    }
+                                }
                             }
+                            FrameKind::HandshakeAck => {
+                                if let Ok(plain) = session_keys.open(
+                                    hdr.seq,
+                                    &buf[..HEADER_LEN],
+                                    &buf[HEADER_LEN..len],
+                                ) {
+                                    if let Ok(ack) =
+                                        serde_json::from_slice::<HandshakeAckPayload>(&plain)
+                                    {
+                                        host_addr = from;
+                                        ack_opt = Some(ack);
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    FrameKind::HandshakeAck => {
-                        if let Ok(plain) = session_keys.open(
-                            hdr.seq,
-                            &buf[..HEADER_LEN],
-                            &buf[HEADER_LEN..len],
-                        ) {
-                            if let Ok(ack) = serde_json::from_slice::<HandshakeAckPayload>(&plain) {
-                                host_addr = from;
-                                ack_opt = Some(ack);
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
+                    Ok(Err(_)) => continue,
+                    Err(_) => break,
                 }
             }
             if ack_opt.is_some() {
