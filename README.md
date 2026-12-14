@@ -1,6 +1,6 @@
 # PeerBus Protocol
 
-Open, zero-central-relay-required peer-to-peer virtual LAN and game lobby protocol powering **PeerBus** and embeddable inside **DeadStream**.
+Open, zero-central-relay-required peer-to-peer virtual LAN and game lobby protocol powering **PeerBus**.
 
 ## Architecture
 - **Host-as-Hub VPN:** The player creating a lobby runs the encrypted virtual LAN hub on their machine (zero central game-traffic servers required).
