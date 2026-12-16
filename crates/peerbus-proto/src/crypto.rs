@@ -26,9 +26,12 @@ impl EphemeralKeypair {
         remote_public: &[u8; 32],
         lobby_id: &str,
         is_initiator: bool,
-    ) -> SessionKeys {
+    ) -> ProtoResult<SessionKeys> {
         let remote = X25519Public::from(*remote_public);
         let shared = self.secret.diffie_hellman(&remote);
+        if !shared.was_contributory() {
+            return Err(ProtoError::CryptoFailure);
+        }
 
         let tx_label = if is_initiator {
             b"peerbus-c2s-v1"
@@ -44,12 +47,12 @@ impl EphemeralKeypair {
         let tx_key = kdf_key(shared.as_bytes(), lobby_id.as_bytes(), tx_label);
         let rx_key = kdf_key(shared.as_bytes(), lobby_id.as_bytes(), rx_label);
 
-        SessionKeys {
+        Ok(SessionKeys {
             tx: ChaCha20Poly1305::new((&tx_key).into()),
             rx: ChaCha20Poly1305::new((&rx_key).into()),
             next_tx_seq: 1,
             replay: ReplayWindow::default(),
-        }
+        })
     }
 }
 
@@ -184,8 +187,14 @@ mod tests {
         let client_pub = client_kp.public;
         let host_pub = host_kp.public;
 
-        let mut client = client_kp.derive_session(&host_pub, "lobby-42", true);
-        let mut host = host_kp.derive_session(&client_pub, "lobby-42", false);
+        let mut client = client_kp.derive_session(&host_pub, "lobby-42", true).unwrap();
+        let mut host = host_kp.derive_session(&client_pub, "lobby-42", false).unwrap();
+
+        let bad_kp = EphemeralKeypair::generate();
+        assert!(matches!(
+            bad_kp.derive_session(&[0u8; 32], "lobby-42", true),
+            Err(ProtoError::CryptoFailure)
+        ));
 
         let aad = b"hdr";
         let (s1, ct1) = client.seal(aad, b"hello-lan").unwrap();

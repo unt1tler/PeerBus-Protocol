@@ -37,9 +37,7 @@ use tokio::{
     sync::oneshot,
     task::JoinHandle,
 };
-use tokio_tungstenite::{
-    tungstenite::Message, MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 const HANDSHAKE_ATTEMPTS: usize = 3;
 const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -155,6 +153,8 @@ impl GuestNode {
         tun: TunIO,
     ) -> NodeResult<GuestHandle> {
         let sock = Arc::new(UdpSocket::bind(config.bind_addr).await?);
+        let sock_local = sock.local_addr()?;
+        let sock_v4 = sock_local.is_ipv4();
         let guest_eph = EphemeralKeypair::generate();
         let now = unix_now();
         let ed_pub = identity.verifying_key_bytes();
@@ -175,16 +175,25 @@ impl GuestNode {
             signature: identity.sign(&hello_signable).to_vec(),
         };
 
-        let mut udp_endpoints = config.ticket.endpoints.clone();
+        let mut udp_endpoints: Vec<SocketAddr> = config
+            .ticket
+            .endpoints
+            .iter()
+            .copied()
+            .filter(|ep| ep.is_ipv4() == sock_v4)
+            .collect();
         let mut ws_opt = match config.relay_ws_url.as_deref() {
             Some(url) => connect_relay_ws(url).await,
             None => None,
         };
+        let mut host_offline_via_relay = false;
 
         if let Some(ref mut ws) = ws_opt {
-            let local_port = sock.local_addr()?.port();
-            let mut guest_eps = detect_local_endpoints(local_port);
-            if sock.local_addr()?.is_ipv4() {
+            let mut guest_eps: Vec<SocketAddr> = detect_local_endpoints(sock_local.port())
+                .into_iter()
+                .filter(|ep| ep.is_ipv4() == sock_v4)
+                .collect();
+            if sock_v4 {
                 if let Some(stun) = discover_public_addr_via_stun(&sock, Duration::from_millis(500)).await {
                     if !guest_eps.contains(&stun) {
                         guest_eps.insert(0, stun);
@@ -200,7 +209,7 @@ impl GuestNode {
                 let _ = ws.send(Message::Text(txt.into())).await;
             }
 
-            let ack_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+            let ack_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
             loop {
                 let rem = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
@@ -212,13 +221,14 @@ impl GuestNode {
                             match ctrl {
                                 RelayControlMsg::PunchAck { host_endpoints, .. } => {
                                     for ep in parse_socket_addrs(&host_endpoints) {
-                                        if !udp_endpoints.contains(&ep) {
+                                        if ep.is_ipv4() == sock_v4 && !udp_endpoints.contains(&ep) {
                                             udp_endpoints.push(ep);
                                         }
                                     }
                                     break;
                                 }
                                 RelayControlMsg::HostOffline | RelayControlMsg::HostClosed => {
+                                    host_offline_via_relay = true;
                                     ws_opt = None;
                                     break;
                                 }
@@ -272,8 +282,8 @@ impl GuestNode {
                             }
                         }
                     }
-                    Ok(Err(_)) => continue,
-                    Err(_) => break,
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
         }
@@ -286,12 +296,17 @@ impl GuestNode {
                 &challenge,
                 &config,
             );
-            let mut session_keys =
-                guest_eph.derive_session(&challenge.host_x25519_pub, &config.ticket.lobby_id, true);
+            let mut session_keys = guest_eph
+                .derive_session(&challenge.host_x25519_pub, &config.ticket.lobby_id, true)?;
 
             let mut ack_opt: Option<HandshakeAckPayload> = None;
             for _ in 0..attempts {
-                send_cleartext_json(&sock, host_addr, FrameKind::HandshakeInit, &init).await?;
+                if send_cleartext_json(&sock, host_addr, FrameKind::HandshakeInit, &init)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 let deadline = tokio::time::Instant::now() + attempt_timeout;
                 loop {
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -331,8 +346,8 @@ impl GuestNode {
                                 _ => {}
                             }
                         }
-                        Ok(Err(_)) => continue,
-                        Err(_) => break,
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
                 if ack_opt.is_some() {
@@ -352,7 +367,11 @@ impl GuestNode {
         }
 
         let Some(mut ws) = ws_opt else {
-            return Err(NodeError::Timeout);
+            return Err(if host_offline_via_relay {
+                NodeError::Kicked("lobby is offline or host disconnected".into())
+            } else {
+                NodeError::Timeout
+            });
         };
 
         let relay_eph = EphemeralKeypair::generate();
@@ -378,9 +397,7 @@ impl GuestNode {
             .await
             .map_err(|_| NodeError::Timeout)?;
 
-        let challenge = recv_relay_challenge(&mut ws, &config.ticket)
-            .await
-            .ok_or(NodeError::Timeout)?;
+        let challenge = recv_relay_challenge(&mut ws, &config.ticket).await?;
 
         let init = build_init_payload(
             &identity,
@@ -389,8 +406,8 @@ impl GuestNode {
             &challenge,
             &config,
         );
-        let mut session_keys =
-            relay_eph.derive_session(&challenge.host_x25519_pub, &config.ticket.lobby_id, true);
+        let mut session_keys = relay_eph
+            .derive_session(&challenge.host_x25519_pub, &config.ticket.lobby_id, true)?;
 
         let init_pkt = encode_cleartext_json(FrameKind::HandshakeInit, &init)?;
         ws.send(Message::Binary(init_pkt.into()))
@@ -493,12 +510,12 @@ fn build_init_payload(
 async fn recv_relay_challenge(
     ws: &mut RelayWs,
     ticket: &InviteTicket,
-) -> Option<HandshakeChallengePayload> {
+) -> NodeResult<HandshakeChallengePayload> {
     let deadline = tokio::time::Instant::now() + RELAY_STEP_TIMEOUT;
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
-            return None;
+            return Err(NodeError::Timeout);
         }
         match tokio::time::timeout(rem, ws.next()).await {
             Ok(Some(Ok(Message::Binary(bin)))) => {
@@ -508,24 +525,26 @@ async fn recv_relay_challenge(
                             &bin[HEADER_LEN..],
                         ) {
                             if verify_challenge(&ch, ticket) {
-                                return Some(ch);
+                                return Ok(ch);
                             }
                         }
                     }
                 }
             }
             Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(
-                    RelayControlMsg::HostOffline | RelayControlMsg::HostClosed,
-                ) = serde_json::from_str::<RelayControlMsg>(&txt)
+                if let Ok(RelayControlMsg::HostOffline | RelayControlMsg::HostClosed) =
+                    serde_json::from_str::<RelayControlMsg>(&txt)
                 {
-                    return None;
+                    return Err(NodeError::Kicked("lobby is offline or host disconnected".into()));
                 }
             }
             Ok(Some(Ok(Message::Ping(d)))) => {
                 let _ = ws.send(Message::Pong(d)).await;
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => return None,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                return Err(NodeError::TunnelClosed);
+            }
+            Err(_) => return Err(NodeError::Timeout),
             Ok(_) => {}
         }
     }
@@ -569,19 +588,19 @@ async fn recv_relay_ack(
                 }
             }
             Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(
-                    RelayControlMsg::HostOffline | RelayControlMsg::HostClosed,
-                ) = serde_json::from_str::<RelayControlMsg>(&txt)
+                if let Ok(RelayControlMsg::HostOffline | RelayControlMsg::HostClosed) =
+                    serde_json::from_str::<RelayControlMsg>(&txt)
                 {
-                    return Err(NodeError::Timeout);
+                    return Err(NodeError::Kicked("lobby is offline or host disconnected".into()));
                 }
             }
             Ok(Some(Ok(Message::Ping(d)))) => {
                 let _ = ws.send(Message::Pong(d)).await;
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => {
-                return Err(NodeError::Timeout);
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                return Err(NodeError::TunnelClosed);
             }
+            Err(_) => return Err(NodeError::Timeout),
             Ok(_) => {}
         }
     }
@@ -616,6 +635,15 @@ enum GuestTransport {
         ws_sink: SplitSink<RelayWs, Message>,
         ws_stream: SplitStream<RelayWs>,
     },
+}
+
+enum InboundEvent {
+    Frame {
+        bytes: Vec<u8>,
+        udp_from: Option<SocketAddr>,
+    },
+    WsPing(Vec<u8>),
+    Closed(Option<&'static str>),
 }
 
 impl GuestTransport {
@@ -666,13 +694,24 @@ async fn run_guest(
                 transport.close().await;
                 break;
             }
-            inbound = recv_inbound_frame(&mut transport, &mut recv_buf) => {
-                let Some(frame) = inbound else {
-                    if matches!(transport, GuestTransport::Relay { .. }) {
-                        snapshot.write().unwrap().disconnect_reason = Some("relay disconnected".into());
+            inbound = recv_inbound_event(&mut transport, &mut recv_buf) => {
+                let (frame, udp_from) = match inbound {
+                    InboundEvent::Frame { bytes, udp_from } => (bytes, udp_from),
+                    InboundEvent::WsPing(data) => {
+                        if let GuestTransport::Relay { ref mut ws_sink, .. } = transport {
+                            if ws_sink.send(Message::Pong(data.into())).await.is_err() {
+                                snapshot.write().unwrap().disconnect_reason = Some("relay disconnected".into());
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    InboundEvent::Closed(reason) => {
+                        if let Some(msg) = reason {
+                            snapshot.write().unwrap().disconnect_reason = Some(msg.into());
+                        }
                         break;
                     }
-                    continue;
                 };
                 let Ok(header) = FrameHeader::decode(&frame) else {
                     continue;
@@ -683,12 +722,24 @@ async fn run_guest(
                 let Ok(plaintext) = keys.open(header.seq, &frame[..HEADER_LEN], &frame[HEADER_LEN..]) else {
                     continue;
                 };
+                if let (Some(from), GuestTransport::Udp { ref mut host_addr, .. }) = (udp_from, &mut transport) {
+                    if *host_addr != from {
+                        *host_addr = from;
+                    }
+                }
                 last_host_rx = tokio::time::Instant::now();
 
                 match header.kind {
                     FrameKind::UnicastIp | FrameKind::BroadcastIp => {
-                        if plaintext.len() <= VIRTUAL_MTU && parse_ipv4_endpoints(&plaintext).is_some() {
-                            let _ = tun.tx_to_os.try_send(plaintext);
+                        if plaintext.len() <= VIRTUAL_MTU {
+                            if let Some((src, dst)) = parse_ipv4_endpoints(&plaintext) {
+                                if src != assigned_ip
+                                    && (dst == assigned_ip
+                                        || is_lan_broadcast_or_multicast(dst, subnet_net, subnet_mask))
+                                {
+                                    let _ = tun.tx_to_os.try_send(plaintext);
+                                }
+                            }
                         }
                     }
                     FrameKind::Ping => {
@@ -759,31 +810,42 @@ async fn run_guest(
     connected.store(false, Ordering::Release);
 }
 
-async fn recv_inbound_frame<'a>(
+async fn recv_inbound_event(
     transport: &mut GuestTransport,
-    udp_buf: &'a mut [u8],
-) -> Option<Vec<u8>> {
+    udp_buf: &mut [u8],
+) -> InboundEvent {
     match transport {
-        GuestTransport::Udp { sock, host_addr } => {
-            let (len, from) = sock.recv_from(udp_buf).await.ok()?;
-            *host_addr = from;
-            Some(udp_buf[..len].to_vec())
-        }
-        GuestTransport::Relay { ws_sink, ws_stream } => loop {
-            match ws_stream.next().await {
-                Some(Ok(Message::Binary(bin))) => return Some(bin.to_vec()),
-                Some(Ok(Message::Ping(d))) => {
-                    let _ = ws_sink.send(Message::Pong(d)).await;
+        GuestTransport::Udp { sock, .. } => loop {
+            match sock.recv_from(udp_buf).await {
+                Ok((len, from)) => {
+                    return InboundEvent::Frame {
+                        bytes: udp_buf[..len].to_vec(),
+                        udp_from: Some(from),
+                    };
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(_) => return InboundEvent::Closed(Some("udp socket error")),
+            }
+        },
+        GuestTransport::Relay { ws_stream, .. } => loop {
+            match ws_stream.next().await {
+                Some(Ok(Message::Binary(bin))) => {
+                    return InboundEvent::Frame {
+                        bytes: bin.to_vec(),
+                        udp_from: None,
+                    };
+                }
+                Some(Ok(Message::Ping(d))) => return InboundEvent::WsPing(d.to_vec()),
                 Some(Ok(Message::Text(txt))) => {
-                    if let Ok(
-                        RelayControlMsg::HostClosed | RelayControlMsg::HostOffline,
-                    ) = serde_json::from_str::<RelayControlMsg>(&txt)
+                    if let Ok(RelayControlMsg::HostClosed | RelayControlMsg::HostOffline) =
+                        serde_json::from_str::<RelayControlMsg>(&txt)
                     {
-                        return None;
+                        return InboundEvent::Closed(Some("host closed lobby"));
                     }
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return None,
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    return InboundEvent::Closed(Some("relay disconnected"));
+                }
                 _ => {}
             }
         },

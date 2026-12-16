@@ -8,6 +8,7 @@ use peerbus_proto::{
 };
 use std::{
     net::{IpAddr, Ipv4Addr},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -17,7 +18,26 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use wintun::{Adapter, Session, Wintun};
 
 const PEERBUS_ADAPTER_GUID: u128 = 0x7065_6572_6275_735f_6e69_635f_3030_3031;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RING_CAPACITY: u32 = 0x40_0000;
+
+fn adapter_guid_for_name(name: &str) -> u128 {
+    if name == "PeerBus" {
+        return PEERBUS_ADAPTER_GUID;
+    }
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for b in name.as_bytes() {
+        h ^= u128::from(*b);
+        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    (h & !(0xF << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62)
+}
+
+fn format_subnet_cidr(ip: Ipv4Addr, mask: Ipv4Addr) -> String {
+    let net = Ipv4Addr::from(u32::from(ip) & u32::from(mask));
+    let prefix = u32::from(mask).count_ones();
+    format!("{net}/{prefix}")
+}
 
 #[derive(Clone, Debug)]
 pub struct WintunNicConfig {
@@ -67,7 +87,8 @@ pub fn locate_wintun_dll(explicit: Option<&Path>) -> NodeResult<PathBuf> {
         candidates.push(cwd.join("wintun.dll"));
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app_data).join("PeerBus").join("wintun.dll"));
+        candidates.push(PathBuf::from(&local_app_data).join("PeerBus").join("wintun.dll"));
+        candidates.push(PathBuf::from(local_app_data).join("DeadStream").join("wintun.dll"));
     }
 
     for candidate in &candidates {
@@ -88,6 +109,8 @@ pub struct WintunNic {
     adapter_index: u32,
     adapter_name: String,
     virtual_ip: Ipv4Addr,
+    subnet_mask: Ipv4Addr,
+    allow_subnet_firewall: bool,
     rx_thread: Option<StdJoinHandle<()>>,
     tx_task: Option<JoinHandle<()>>,
 }
@@ -98,13 +121,14 @@ impl WintunNic {
         let wintun: Wintun = unsafe { wintun::load_from_path(&dll_path) }
             .map_err(|e| NodeError::Adapter(format!("failed to load {}: {e}", dll_path.display())))?;
 
+        let guid = adapter_guid_for_name(&config.adapter_name);
         let adapter = match Adapter::open(&wintun, &config.adapter_name) {
             Ok(existing) => existing,
             Err(_) => Adapter::create(
                 &wintun,
                 &config.adapter_name,
                 &config.tunnel_type,
-                Some(PEERBUS_ADAPTER_GUID),
+                Some(guid),
             )
             .map_err(|e| {
                 NodeError::Adapter(format!(
@@ -125,18 +149,13 @@ impl WintunNic {
             )
             .map_err(|e| NodeError::Adapter(format!("failed to assign virtual IP: {e}")))?;
 
-        let _ = adapter.set_mtu(config.mtu);
+        let _ = set_interface_mtu(adapter_index, config.mtu);
         let _ = set_interface_metric(adapter_index, config.metric);
 
         if config.allow_subnet_firewall {
-            let subnet_cidr = format!(
-                "{}.{}.0.0/24",
-                DEFAULT_SUBNET_PREFIX[0], DEFAULT_SUBNET_PREFIX[1]
-            );
-            let _ = crate::tun::windows::allow_virtual_subnet_firewall(
-                "PeerBus Virtual Subnet",
-                &subnet_cidr,
-            );
+            let subnet_cidr = format_subnet_cidr(config.virtual_ip, config.subnet_mask);
+            let rule_name = format!("PeerBus Virtual Subnet ({})", config.adapter_name);
+            let _ = crate::tun::windows::allow_virtual_subnet_firewall(&rule_name, &subnet_cidr);
             if let Ok(exe) = std::env::current_exe() {
                 let _ = crate::tun::windows::allow_firewall_udp_program(
                     "PeerBus P2P UDP",
@@ -198,6 +217,8 @@ impl WintunNic {
                 adapter_index,
                 adapter_name: config.adapter_name,
                 virtual_ip: config.virtual_ip,
+                subnet_mask: config.subnet_mask,
+                allow_subnet_firewall: config.allow_subnet_firewall,
                 rx_thread: Some(rx_thread),
                 tx_task: Some(tx_task),
             },
@@ -226,6 +247,12 @@ impl WintunNic {
             .set_network_addresses_tuple(IpAddr::V4(ip), IpAddr::V4(mask), None)
             .map_err(|e| NodeError::Adapter(format!("failed to update virtual IP: {e}")))?;
         self.virtual_ip = ip;
+        self.subnet_mask = mask;
+        if self.allow_subnet_firewall {
+            let subnet_cidr = format_subnet_cidr(ip, mask);
+            let rule_name = format!("PeerBus Virtual Subnet ({})", self.adapter_name);
+            let _ = crate::tun::windows::allow_virtual_subnet_firewall(&rule_name, &subnet_cidr);
+        }
         Ok(())
     }
 
@@ -251,13 +278,37 @@ impl Drop for WintunNic {
             task.abort();
         }
         if let Some(handle) = self.rx_thread.take() {
-            let _ = handle.join();
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = handle.join();
+            }
         }
     }
 }
 
+fn set_interface_mtu(interface_index: u32, mtu: usize) -> NodeResult<()> {
+    let out = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "subinterface",
+            &interface_index.to_string(),
+            &format!("mtu={mtu}"),
+            "store=persistent",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(NodeError::Adapter(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn set_interface_metric(interface_index: u32, metric: u32) -> NodeResult<()> {
     let out = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "interface",
             "ipv4",

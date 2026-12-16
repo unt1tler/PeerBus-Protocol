@@ -630,7 +630,9 @@ mod tests {
         let ahdr = FrameHeader::decode(&buf[..alen]).unwrap();
         assert_eq!(ahdr.kind, FrameKind::HandshakeAck);
 
-        let mut keys = raw_eph.derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true);
+        let mut keys = raw_eph
+            .derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true)
+            .unwrap();
         let plain = keys.open(ahdr.seq, &buf[..HEADER_LEN], &buf[HEADER_LEN..alen]).unwrap();
         let ack: crate::wire::HandshakeAckPayload = serde_json::from_slice(&plain).unwrap();
 
@@ -922,7 +924,9 @@ mod tests {
 
         let (alen, _) = sock_a.recv_from(&mut buf).await.unwrap();
         let ahdr = FrameHeader::decode(&buf[..alen]).unwrap();
-        let mut keys = eph.derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true);
+        let mut keys = eph
+            .derive_session(&ch.host_x25519_pub, &ticket.lobby_id, true)
+            .unwrap();
         let plain = keys.open(ahdr.seq, &buf[..HEADER_LEN], &buf[HEADER_LEN..alen]).unwrap();
         let ack: crate::wire::HandshakeAckPayload = serde_json::from_slice(&plain).unwrap();
 

@@ -95,7 +95,7 @@ pub fn parse_ipv4_endpoints(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
         return None;
     }
     let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if total_len != 0 && total_len > packet.len() {
+    if total_len < ihl * 4 || total_len > packet.len() {
         return None;
     }
     let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
@@ -163,6 +163,15 @@ mod tests {
         truncated_total_len[0] = 0x45;
         truncated_total_len[2..4].copy_from_slice(&40u16.to_be_bytes());
         assert!(parse_ipv4_endpoints(&truncated_total_len).is_none());
+
+        let mut zero_total_len = [0u8; 20];
+        zero_total_len[0] = 0x45;
+        assert!(parse_ipv4_endpoints(&zero_total_len).is_none());
+
+        let mut short_total_len = [0u8; 20];
+        short_total_len[0] = 0x45;
+        short_total_len[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert!(parse_ipv4_endpoints(&short_total_len).is_none());
 
         let mut valid = [0u8; 24];
         valid[0] = 0x46;

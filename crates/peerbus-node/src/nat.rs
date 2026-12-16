@@ -140,15 +140,23 @@ pub async fn discover_public_addr_via_stun(
     None
 }
 
-pub async fn send_stun_probe_requests(sock: &UdpSocket) -> Vec<[u8; 12]> {
-    let mut txns = Vec::new();
+pub async fn resolve_stun_targets() -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
     for server in DEFAULT_STUN_SERVERS.iter().take(2) {
-        let Ok(mut resolved) = tokio::net::lookup_host(server).await else {
-            continue;
-        };
-        let Some(target) = resolved.find(|addr| addr.is_ipv4()) else {
-            continue;
-        };
+        if let Ok(mut resolved) = tokio::net::lookup_host(server).await {
+            if let Some(target) = resolved.find(|addr| addr.is_ipv4()) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+    }
+    targets
+}
+
+pub async fn send_stun_probes_to(sock: &UdpSocket, targets: &[SocketAddr]) -> Vec<[u8; 12]> {
+    let mut txns = Vec::with_capacity(targets.len());
+    for &target in targets {
         let mut txn_id = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut txn_id);
         let req = build_stun_binding_request(&txn_id);
@@ -157,6 +165,11 @@ pub async fn send_stun_probe_requests(sock: &UdpSocket) -> Vec<[u8; 12]> {
         }
     }
     txns
+}
+
+pub async fn send_stun_probe_requests(sock: &UdpSocket) -> Vec<[u8; 12]> {
+    let targets = resolve_stun_targets().await;
+    send_stun_probes_to(sock, &targets).await
 }
 
 async fn probe_stun_server(

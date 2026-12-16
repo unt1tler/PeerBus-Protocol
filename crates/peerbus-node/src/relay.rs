@@ -1,17 +1,19 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    sync::Once,
-    time::Duration,
+use std::{net::SocketAddr, sync::Once, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::Instant,
 };
-use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 static RUSTLS_INIT: Once = Once::new();
 
 pub const PUNCH_MARKER: &[u8; 4] = b"PBPR";
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_IDLE_PING_INTERVAL: Duration = Duration::from_secs(25);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -98,8 +100,9 @@ pub fn decode_host_relay_frame(frame: &[u8]) -> Option<(u32, &[u8])> {
 
 pub async fn connect_relay_ws(
     url: &str,
-) -> Option<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
-{
+) -> Option<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -120,25 +123,28 @@ pub fn spawn_host_relay(
     ws_url: String,
     evt_tx: mpsc::Sender<HostRelayEvent>,
     ready_tx: Option<oneshot::Sender<()>>,
-) -> mpsc::Sender<HostRelayOut> {
+) -> (mpsc::Sender<HostRelayOut>, oneshot::Sender<()>, JoinHandle<()>) {
     let (out_tx, mut out_rx) = mpsc::channel::<HostRelayOut>(512);
-    tokio::spawn(async move {
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let task = tokio::spawn(async move {
         let mut ready_once = ready_tx;
         let mut backoff = Duration::from_millis(500);
 
         'outer: loop {
-            let Some(ws) = connect_relay_ws(&ws_url).await else {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            let ws_opt = tokio::select! {
+                _ = &mut stop_rx => break 'outer,
+                res = connect_relay_ws(&ws_url) => res,
+            };
+            let Some(ws) = ws_opt else {
                 drop(ready_once.take());
-                if out_rx.is_closed() {
-                    break;
-                }
+                while out_rx.try_recv().is_ok() {}
                 tokio::select! {
+                    _ = &mut stop_rx => break 'outer,
                     _ = tokio::time::sleep(backoff) => {}
-                    maybe = out_rx.recv() => {
-                        if maybe.is_none() {
-                            break 'outer;
-                        }
-                    }
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
@@ -150,38 +156,43 @@ pub fn spawn_host_relay(
             }
 
             let (mut sink, mut stream) = ws.split();
+            let mut last_rx = Instant::now();
+            let mut ping_deadline = Instant::now() + RELAY_IDLE_PING_INTERVAL;
+
             loop {
                 tokio::select! {
+                    _ = &mut stop_rx => {
+                        while let Ok(out) = out_rx.try_recv() {
+                            if let Some(msg) = encode_host_out(out) {
+                                let _ = sink.send(msg).await;
+                            }
+                        }
+                        let _ = sink.send(Message::Close(None)).await;
+                        break 'outer;
+                    }
                     msg = out_rx.recv() => {
                         let Some(out) = msg else {
                             let _ = sink.send(Message::Close(None)).await;
                             break 'outer;
                         };
-                        let ws_msg = match out {
-                            HostRelayOut::PunchAck { conn_id, host_endpoints } => {
-                                let payload = RelayControlMsg::PunchAck {
-                                    conn_id: Some(conn_id),
-                                    host_endpoints: format_socket_addrs(&host_endpoints),
-                                };
-                                match serde_json::to_string(&payload) {
-                                    Ok(s) => Message::Text(s.into()),
-                                    Err(_) => continue,
-                                }
-                            }
-                            HostRelayOut::Packet { conn_id, bytes } => {
-                                Message::Binary(encode_host_relay_frame(conn_id, &bytes).into())
-                            }
+                        let Some(ws_msg) = encode_host_out(out) else {
+                            continue;
                         };
                         if sink.send(ws_msg).await.is_err() {
                             break;
                         }
+                        ping_deadline = Instant::now() + RELAY_IDLE_PING_INTERVAL;
                     }
                     inbound = stream.next() => {
                         let Some(Ok(frame)) = inbound else {
                             break;
                         };
+                        last_rx = Instant::now();
                         match frame {
                             Message::Text(txt) => {
+                                if txt.as_str() == "pong" {
+                                    continue;
+                                }
                                 if let Ok(ctrl) = serde_json::from_str::<RelayControlMsg>(&txt) {
                                     match ctrl {
                                         RelayControlMsg::Punch { conn_id: Some(cid), endpoints, .. } => {
@@ -214,9 +225,39 @@ pub fn spawn_host_relay(
                             _ => {}
                         }
                     }
+                    _ = tokio::time::sleep_until(ping_deadline) => {
+                        if last_rx.elapsed() >= RELAY_IDLE_TIMEOUT {
+                            break;
+                        }
+                        if sink.send(Message::Text("ping".into())).await.is_err() {
+                            break;
+                        }
+                        ping_deadline = Instant::now() + RELAY_IDLE_PING_INTERVAL;
+                    }
                 }
             }
         }
     });
-    out_tx
+
+    (out_tx, stop_tx, task)
+}
+
+fn encode_host_out(out: HostRelayOut) -> Option<Message> {
+    match out {
+        HostRelayOut::PunchAck {
+            conn_id,
+            host_endpoints,
+        } => {
+            let payload = RelayControlMsg::PunchAck {
+                conn_id: Some(conn_id),
+                host_endpoints: format_socket_addrs(&host_endpoints),
+            };
+            serde_json::to_string(&payload)
+                .ok()
+                .map(|s| Message::Text(s.into()))
+        }
+        HostRelayOut::Packet { conn_id, bytes } => {
+            Some(Message::Binary(encode_host_relay_frame(conn_id, &bytes).into()))
+        }
+    }
 }

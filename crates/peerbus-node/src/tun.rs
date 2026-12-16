@@ -56,6 +56,7 @@ pub mod windows {
         mask: Ipv4Addr,
     ) -> NodeResult<()> {
         let output = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "interface",
                 "ip",
