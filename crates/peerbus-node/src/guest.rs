@@ -6,8 +6,8 @@ use crate::{
     tun::TunIO,
     wire::{
         HandshakeAckPayload, HandshakeChallengePayload, HandshakeHelloPayload,
-        HandshakeInitPayload, HandshakeRejectPayload, KickedPayload, PeerDirectoryPayload,
-        PingPayload, PongPayload,
+        HandshakeInitPayload, HandshakeRejectPayload, KickedPayload, PeerDirectoryChunkPayload,
+        PeerDirectoryPayload, PingPayload, PongPayload,
     },
 };
 use futures_util::{
@@ -669,6 +669,62 @@ impl GuestTransport {
     }
 }
 
+struct DirectoryAssembler {
+    batch_id: u64,
+    total_chunks: u16,
+    lobby_info: Option<LobbyInfo>,
+    chunks: Vec<Option<Vec<ConnectedPeerInfo>>>,
+}
+
+impl DirectoryAssembler {
+    fn new() -> Self {
+        Self {
+            batch_id: 0,
+            total_chunks: 0,
+            lobby_info: None,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn ingest(
+        &mut self,
+        chunk: PeerDirectoryChunkPayload,
+    ) -> Option<(Option<LobbyInfo>, Vec<ConnectedPeerInfo>)> {
+        if chunk.total_chunks == 0 || chunk.chunk_index >= chunk.total_chunks {
+            return None;
+        }
+        if chunk.batch_id < self.batch_id {
+            return None;
+        }
+        if chunk.batch_id > self.batch_id {
+            self.batch_id = chunk.batch_id;
+            self.total_chunks = chunk.total_chunks;
+            self.lobby_info = None;
+            self.chunks = vec![None; chunk.total_chunks as usize];
+        } else if self.chunks.len() != chunk.total_chunks as usize {
+            self.total_chunks = chunk.total_chunks;
+            self.chunks = vec![None; chunk.total_chunks as usize];
+        }
+        if let Some(info) = chunk.lobby_info {
+            self.lobby_info = Some(info);
+        }
+        let idx = chunk.chunk_index as usize;
+        if idx < self.chunks.len() {
+            self.chunks[idx] = Some(chunk.peers);
+        }
+        if self.chunks.iter().all(Option::is_some) {
+            let mut merged = Vec::new();
+            for part in self.chunks.drain(..).flatten() {
+                merged.extend(part);
+            }
+            merged.sort_by_key(|p| p.peer_slot);
+            self.total_chunks = 0;
+            return Some((self.lobby_info.take(), merged));
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_guest(
     mut transport: GuestTransport,
@@ -686,6 +742,7 @@ async fn run_guest(
     let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_host_rx = tokio::time::Instant::now();
+    let mut dir_asm = DirectoryAssembler::new();
 
     loop {
         tokio::select! {
@@ -761,6 +818,19 @@ async fn run_guest(
                             let mut guard = snapshot.write().unwrap();
                             guard.lobby_info = dir.lobby_info;
                             guard.peers = dir.peers;
+                        }
+                    }
+                    FrameKind::PeerDirectoryChunk => {
+                        if let Ok(chunk) =
+                            serde_json::from_slice::<PeerDirectoryChunkPayload>(&plaintext)
+                        {
+                            if let Some((maybe_info, peers)) = dir_asm.ingest(chunk) {
+                                let mut guard = snapshot.write().unwrap();
+                                if let Some(info) = maybe_info {
+                                    guard.lobby_info = info;
+                                }
+                                guard.peers = peers;
+                            }
                         }
                     }
                     FrameKind::Kicked => {

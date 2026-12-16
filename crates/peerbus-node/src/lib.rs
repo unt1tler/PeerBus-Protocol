@@ -454,14 +454,14 @@ mod tests {
     async fn large_lobby_directory_over_4kb_succeeds() {
         let host_id = PeerIdentity::generate("BigRoomHost");
         let mut cfg = test_host_config(None);
-        cfg.max_players = 32;
+        cfg.max_players = 48;
         let (host_tun, _host_nic) = loopback_nic(128);
         let host = HostHub::start(host_id, cfg, host_tun).await.unwrap();
         let ticket = InviteTicket::decode(&host.invite_ticket().await.unwrap()).unwrap();
 
         let mut guests = Vec::new();
         let mut nics = Vec::new();
-        for i in 0..24 {
+        for i in 0..32 {
             let pid = PeerIdentity::generate(format!("PlayerWithLongName_{i:02}"));
             let (tun, nic) = loopback_nic(16);
             let g = GuestNode::connect(pid, GuestConfig::from_invite(ticket.clone(), None), tun)
@@ -471,9 +471,24 @@ mod tests {
             nics.push(nic);
         }
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(guests[0].peers().len(), 25);
-        assert_eq!(guests[23].peers().len(), 25);
+        let mut converged = false;
+        for _ in 0..25 {
+            if guests[0].peers().len() == 33
+                && guests[15].peers().len() == 33
+                && guests[31].peers().len() == 33
+            {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            converged,
+            "32-guest directory did not converge: g0={}, g15={}, g31={}",
+            guests[0].peers().len(),
+            guests[15].peers().len(),
+            guests[31].peers().len()
+        );
 
         for g in guests {
             g.disconnect().await;

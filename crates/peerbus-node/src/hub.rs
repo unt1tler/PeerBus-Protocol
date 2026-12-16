@@ -9,8 +9,8 @@ use crate::{
     tun::TunIO,
     wire::{
         HandshakeAckPayload, HandshakeChallengePayload, HandshakeHelloPayload,
-        HandshakeInitPayload, HandshakeRejectPayload, KickedPayload, PeerDirectoryPayload,
-        PingPayload, PongPayload,
+        HandshakeInitPayload, HandshakeRejectPayload, KickedPayload, PeerDirectoryChunkPayload,
+        PeerDirectoryPayload, PingPayload, PongPayload,
     },
 };
 use peerbus_proto::{
@@ -44,6 +44,9 @@ const MAX_PENDING_CHALLENGES: usize = 256;
 const CHALLENGE_TTL: Duration = Duration::from_secs(15);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK_INTERVAL: Duration = Duration::from_secs(2);
+const DIRECTORY_PEERS_PER_CHUNK: usize = 4;
+const COMPACT_ACK_PEER_LIMIT: usize = 4;
+const LARGE_LOBBY_COALESCE_THRESHOLD: usize = 6;
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
@@ -432,6 +435,8 @@ impl HostHub {
             slot_by_addr: HashMap::new(),
             pending_challenges: HashMap::new(),
             recent_acks: HashMap::new(),
+            next_dir_batch_id: 1,
+            pending_dir_flush: None,
         };
 
         let task = tokio::spawn(run_hub(
@@ -475,6 +480,8 @@ struct HubState {
     slot_by_addr: HashMap<PeerTransport, u16>,
     pending_challenges: HashMap<[u8; 32], PendingChallenge>,
     recent_acks: HashMap<[u8; 32], (PeerId, Vec<u8>, Instant)>,
+    next_dir_batch_id: u64,
+    pending_dir_flush: Option<tokio::time::Instant>,
 }
 
 impl HubState {
@@ -807,13 +814,23 @@ impl HubState {
 
         let lobby_info = self.lobby_info();
         let peers = self.peer_list();
+        let needs_chunked_sync = peers.len() > COMPACT_ACK_PEER_LIMIT;
+        let ack_peers = if needs_chunked_sync {
+            peers
+                .iter()
+                .filter(|p| p.is_host || p.peer_slot == slot)
+                .cloned()
+                .collect()
+        } else {
+            peers.clone()
+        };
         let ack = HandshakeAckPayload {
             assigned_slot: slot,
             assigned_ip: virtual_ip,
             host_ip: self.allocator.host_ip(),
             subnet_mask: DEFAULT_SUBNET_MASK,
-            lobby_info,
-            peers,
+            lobby_info: lobby_info.clone(),
+            peers: ack_peers,
         };
         if let Ok(bytes) = serde_json::to_vec(&ack) {
             if let Some(session) = self.peers_by_slot.get_mut(&slot) {
@@ -838,7 +855,30 @@ impl HubState {
                 }
             }
         }
-        self.broadcast_directory_except(Some(slot)).await;
+        if needs_chunked_sync {
+            let frames = self.build_directory_frames(&lobby_info, &peers);
+            if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
+                for (kind, payload) in frames {
+                    let _ = send_encrypted(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        sess,
+                        kind,
+                        &payload,
+                    )
+                    .await;
+                }
+            }
+        }
+        if self.peers_by_slot.len() > LARGE_LOBBY_COALESCE_THRESHOLD {
+            if self.pending_dir_flush.is_none() {
+                self.pending_dir_flush =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(60));
+            }
+        } else {
+            self.pending_dir_flush = None;
+            self.broadcast_directory_except(Some(slot)).await;
+        }
     }
 
     async fn handle_encrypted_frame(
@@ -1044,14 +1084,64 @@ impl HubState {
         false
     }
 
+    fn build_directory_frames(
+        &mut self,
+        lobby_info: &LobbyInfo,
+        peers: &[ConnectedPeerInfo],
+    ) -> Vec<(FrameKind, Vec<u8>)> {
+        if peers.len() <= DIRECTORY_PEERS_PER_CHUNK {
+            let dir = PeerDirectoryPayload {
+                lobby_info: lobby_info.clone(),
+                peers: peers.to_vec(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&dir) {
+                if bytes.len() <= 1150 {
+                    return vec![(FrameKind::PeerDirectory, bytes)];
+                }
+            }
+        }
+
+        let batch_id = self.next_dir_batch_id;
+        self.next_dir_batch_id = self.next_dir_batch_id.wrapping_add(1).max(1);
+
+        let total_chunks = peers.chunks(DIRECTORY_PEERS_PER_CHUNK).len().max(1) as u16;
+        let mut out = Vec::with_capacity(total_chunks as usize);
+        if peers.is_empty() {
+            let chunk = PeerDirectoryChunkPayload {
+                batch_id,
+                chunk_index: 0,
+                total_chunks: 1,
+                lobby_info: Some(lobby_info.clone()),
+                peers: Vec::new(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&chunk) {
+                out.push((FrameKind::PeerDirectoryChunk, bytes));
+            }
+            return out;
+        }
+        for (idx, slice) in peers.chunks(DIRECTORY_PEERS_PER_CHUNK).enumerate() {
+            let chunk = PeerDirectoryChunkPayload {
+                batch_id,
+                chunk_index: idx as u16,
+                total_chunks,
+                lobby_info: (idx == 0).then(|| lobby_info.clone()),
+                peers: slice.to_vec(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&chunk) {
+                out.push((FrameKind::PeerDirectoryChunk, bytes));
+            }
+        }
+        out
+    }
+
     async fn broadcast_directory_except(&mut self, skip_slot: Option<u16>) {
-        let dir = PeerDirectoryPayload {
-            lobby_info: self.lobby_info(),
-            peers: self.peer_list(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&dir) else {
+        self.pending_dir_flush = None;
+        let lobby_info = self.lobby_info();
+        let peers = self.peer_list();
+        let frames = self.build_directory_frames(&lobby_info, &peers);
+        if frames.is_empty() {
             return;
-        };
+        }
         let targets: Vec<u16> = self
             .peers_by_slot
             .keys()
@@ -1060,14 +1150,16 @@ impl HubState {
             .collect();
         for slot in targets {
             if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                let _ = send_encrypted(
-                    &self.sock,
-                    self.relay_out_tx.as_ref(),
-                    sess,
-                    FrameKind::PeerDirectory,
-                    &bytes,
-                )
-                .await;
+                for (kind, bytes) in &frames {
+                    let _ = send_encrypted(
+                        &self.sock,
+                        self.relay_out_tx.as_ref(),
+                        sess,
+                        *kind,
+                        bytes,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1127,6 +1219,14 @@ async fn run_hub(
         let punch_wait = async {
             if let Some(ref p) = pending_punch {
                 tokio::time::sleep_until(p.deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let dir_wait = async {
+            if let Some(deadline) = state.pending_dir_flush {
+                tokio::time::sleep_until(deadline).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -1206,6 +1306,9 @@ async fn run_hub(
                         state.emit_punch_ack(cid);
                     }
                 }
+            }
+            _ = dir_wait => {
+                state.broadcast_directory_except(None).await;
             }
             tun_pkt = state.tun.rx_from_os.recv() => {
                 match tun_pkt {

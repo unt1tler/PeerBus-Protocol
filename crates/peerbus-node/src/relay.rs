@@ -124,7 +124,7 @@ pub fn spawn_host_relay(
     evt_tx: mpsc::Sender<HostRelayEvent>,
     ready_tx: Option<oneshot::Sender<()>>,
 ) -> (mpsc::Sender<HostRelayOut>, oneshot::Sender<()>, JoinHandle<()>) {
-    let (out_tx, mut out_rx) = mpsc::channel::<HostRelayOut>(512);
+    let (out_tx, mut out_rx) = mpsc::channel::<HostRelayOut>(4096);
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
     let task = tokio::spawn(async move {

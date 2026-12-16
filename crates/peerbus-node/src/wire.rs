@@ -145,3 +145,13 @@ pub struct PeerDirectoryPayload {
     pub lobby_info: LobbyInfo,
     pub peers: Vec<ConnectedPeerInfo>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerDirectoryChunkPayload {
+    pub batch_id: u64,
+    pub chunk_index: u16,
+    pub total_chunks: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lobby_info: Option<LobbyInfo>,
+    pub peers: Vec<ConnectedPeerInfo>,
+}

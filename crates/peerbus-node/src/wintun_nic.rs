@@ -170,8 +170,8 @@ impl WintunNic {
                 .map_err(|e| NodeError::Adapter(format!("failed to start Wintun session: {e}")))?,
         );
 
-        let (to_node_tx, to_node_rx) = mpsc::channel::<Vec<u8>>(512);
-        let (to_os_tx, mut to_os_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (to_node_tx, to_node_rx) = mpsc::channel::<Vec<u8>>(2048);
+        let (to_os_tx, mut to_os_rx) = mpsc::channel::<Vec<u8>>(2048);
 
         let rx_session = Arc::clone(&session);
         let rx_thread = std::thread::Builder::new()

@@ -21,6 +21,7 @@ pub enum FrameKind {
     HandshakeChallenge = 11,
     HandshakeReject = 12,
     Disconnect = 13,
+    PeerDirectoryChunk = 14,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -41,6 +42,7 @@ impl TryFrom<u8> for FrameKind {
             11 => Ok(Self::HandshakeChallenge),
             12 => Ok(Self::HandshakeReject),
             13 => Ok(Self::Disconnect),
+            14 => Ok(Self::PeerDirectoryChunk),
             _ => Err(ProtoError::MalformedPacket("unknown frame kind")),
         }
     }
