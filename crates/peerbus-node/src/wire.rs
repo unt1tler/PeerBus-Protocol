@@ -118,6 +118,8 @@ pub struct HandshakeAckPayload {
     pub subnet_mask: Ipv4Addr,
     pub lobby_info: LobbyInfo,
     pub peers: Vec<ConnectedPeerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_batch_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,6 +135,8 @@ pub struct PingPayload {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PongPayload {
     pub echoed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_directory_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +148,8 @@ pub struct KickedPayload {
 pub struct PeerDirectoryPayload {
     pub lobby_info: LobbyInfo,
     pub peers: Vec<ConnectedPeerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

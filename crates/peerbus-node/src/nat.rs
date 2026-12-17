@@ -24,7 +24,9 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 pub struct UpnpLease {
     gateway: Gateway<Tokio>,
+    local_v4: Ipv4Addr,
     external_port: u16,
+    description: String,
     pub external_addr: SocketAddr,
 }
 
@@ -57,9 +59,24 @@ impl UpnpLease {
             .ok()?;
         Some(Self {
             gateway,
+            local_v4,
             external_port: local_port,
+            description: description.to_owned(),
             external_addr: SocketAddr::new(ext_ip, local_port),
         })
+    }
+
+    pub async fn renew(&self, lease_secs: u32) -> bool {
+        self.gateway
+            .add_port(
+                PortMappingProtocol::UDP,
+                self.external_port,
+                SocketAddr::new(IpAddr::V4(self.local_v4), self.external_port),
+                lease_secs,
+                &self.description,
+            )
+            .await
+            .is_ok()
     }
 
     pub async fn unmap(self) {

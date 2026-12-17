@@ -147,6 +147,7 @@ struct ConnectedSession {
     tx_bytes: u64,
     joined_at: u64,
     last_seen: Instant,
+    last_dir_resend: Option<Instant>,
 }
 
 pub struct HostHandle {
@@ -436,6 +437,8 @@ impl HostHub {
             pending_challenges: HashMap::new(),
             recent_acks: HashMap::new(),
             next_dir_batch_id: 1,
+            current_dir_gen: 0,
+            last_dir_frames: Vec::new(),
             pending_dir_flush: None,
         };
 
@@ -481,6 +484,8 @@ struct HubState {
     pending_challenges: HashMap<[u8; 32], PendingChallenge>,
     recent_acks: HashMap<[u8; 32], (PeerId, Vec<u8>, Instant)>,
     next_dir_batch_id: u64,
+    current_dir_gen: u64,
+    last_dir_frames: Vec<(FrameKind, Vec<u8>)>,
     pending_dir_flush: Option<tokio::time::Instant>,
 }
 
@@ -805,6 +810,7 @@ impl HubState {
             tx_bytes: 0,
             joined_at: unix_now(),
             last_seen: Instant::now(),
+            last_dir_resend: None,
         };
 
         self.slot_by_peer_id.insert(init.peer_id.clone(), slot);
@@ -815,6 +821,7 @@ impl HubState {
         let lobby_info = self.lobby_info();
         let peers = self.peer_list();
         let needs_chunked_sync = peers.len() > COMPACT_ACK_PEER_LIMIT;
+        let sync_batch_id = self.allocate_dir_batch_id();
         let ack_peers = if needs_chunked_sync {
             peers
                 .iter()
@@ -831,6 +838,7 @@ impl HubState {
             subnet_mask: DEFAULT_SUBNET_MASK,
             lobby_info: lobby_info.clone(),
             peers: ack_peers,
+            dir_batch_id: (!needs_chunked_sync).then_some(sync_batch_id),
         };
         if let Ok(bytes) = serde_json::to_vec(&ack) {
             if let Some(session) = self.peers_by_slot.get_mut(&slot) {
@@ -856,15 +864,17 @@ impl HubState {
             }
         }
         if needs_chunked_sync {
-            let frames = self.build_directory_frames(&lobby_info, &peers);
+            let frames = self.build_directory_frames_with_id(sync_batch_id, &lobby_info, &peers);
+            self.current_dir_gen = sync_batch_id;
+            self.last_dir_frames = frames.clone();
             if let Some(sess) = self.peers_by_slot.get_mut(&slot) {
-                for (kind, payload) in frames {
+                for (kind, payload) in &frames {
                     let _ = send_encrypted(
                         &self.sock,
                         self.relay_out_tx.as_ref(),
                         sess,
-                        kind,
-                        &payload,
+                        *kind,
+                        payload,
                     )
                     .await;
                 }
@@ -877,7 +887,8 @@ impl HubState {
             }
         } else {
             self.pending_dir_flush = None;
-            self.broadcast_directory_except(Some(slot)).await;
+            let reuse_id = (!needs_chunked_sync).then_some(sync_batch_id);
+            self.broadcast_directory_except_with_id(Some(slot), reuse_id).await;
         }
     }
 
@@ -916,6 +927,7 @@ impl HubState {
                 if let Ok(ping) = serde_json::from_slice::<PingPayload>(&plaintext) {
                     let pong = PongPayload {
                         echoed_ms: ping.sent_at_ms,
+                        acked_directory_gen: None,
                     };
                     if let Ok(bytes) = serde_json::to_vec(&pong) {
                         if let Some(sess) = self.peers_by_slot.get_mut(&header.peer_slot) {
@@ -935,8 +947,31 @@ impl HubState {
                 if let Ok(pong) = serde_json::from_slice::<PongPayload>(&plaintext) {
                     let now_ms = unix_millis();
                     let rtt = now_ms.saturating_sub(pong.echoed_ms).min(u32::MAX as u64) as u32;
+                    let needs_resync = self.current_dir_gen > 0
+                        && !self.last_dir_frames.is_empty()
+                        && pong.acked_directory_gen != Some(self.current_dir_gen);
                     if let Some(sess) = self.peers_by_slot.get_mut(&header.peer_slot) {
                         sess.ping_ms = Some(rtt);
+                        if needs_resync {
+                            let now = Instant::now();
+                            let due = sess
+                                .last_dir_resend
+                                .map(|t| now.duration_since(t) >= Duration::from_secs(2))
+                                .unwrap_or(true);
+                            if due {
+                                sess.last_dir_resend = Some(now);
+                                for (kind, bytes) in &self.last_dir_frames {
+                                    let _ = send_encrypted(
+                                        &self.sock,
+                                        self.relay_out_tx.as_ref(),
+                                        sess,
+                                        *kind,
+                                        bytes,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1084,8 +1119,15 @@ impl HubState {
         false
     }
 
-    fn build_directory_frames(
-        &mut self,
+    fn allocate_dir_batch_id(&mut self) -> u64 {
+        let batch_id = self.next_dir_batch_id;
+        self.next_dir_batch_id = self.next_dir_batch_id.wrapping_add(1).max(1);
+        batch_id
+    }
+
+    fn build_directory_frames_with_id(
+        &self,
+        batch_id: u64,
         lobby_info: &LobbyInfo,
         peers: &[ConnectedPeerInfo],
     ) -> Vec<(FrameKind, Vec<u8>)> {
@@ -1093,6 +1135,7 @@ impl HubState {
             let dir = PeerDirectoryPayload {
                 lobby_info: lobby_info.clone(),
                 peers: peers.to_vec(),
+                batch_id: Some(batch_id),
             };
             if let Ok(bytes) = serde_json::to_vec(&dir) {
                 if bytes.len() <= 1150 {
@@ -1100,9 +1143,6 @@ impl HubState {
                 }
             }
         }
-
-        let batch_id = self.next_dir_batch_id;
-        self.next_dir_batch_id = self.next_dir_batch_id.wrapping_add(1).max(1);
 
         let total_chunks = peers.chunks(DIRECTORY_PEERS_PER_CHUNK).len().max(1) as u16;
         let mut out = Vec::with_capacity(total_chunks as usize);
@@ -1135,13 +1175,24 @@ impl HubState {
     }
 
     async fn broadcast_directory_except(&mut self, skip_slot: Option<u16>) {
+        self.broadcast_directory_except_with_id(skip_slot, None).await;
+    }
+
+    async fn broadcast_directory_except_with_id(
+        &mut self,
+        skip_slot: Option<u16>,
+        reuse_batch_id: Option<u64>,
+    ) {
         self.pending_dir_flush = None;
         let lobby_info = self.lobby_info();
         let peers = self.peer_list();
-        let frames = self.build_directory_frames(&lobby_info, &peers);
+        let batch_id = reuse_batch_id.unwrap_or_else(|| self.allocate_dir_batch_id());
+        let frames = self.build_directory_frames_with_id(batch_id, &lobby_info, &peers);
         if frames.is_empty() {
             return;
         }
+        self.current_dir_gen = batch_id;
+        self.last_dir_frames = frames.clone();
         let targets: Vec<u16> = self
             .peers_by_slot
             .keys()
@@ -1213,6 +1264,9 @@ async fn run_hub(
     let mut recv_buf = vec![0u8; 32768];
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut upnp_renew = tokio::time::interval(Duration::from_secs(1800));
+    upnp_renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    upnp_renew.tick().await;
     let mut pending_punch: Option<PendingPunchProbe> = None;
 
     loop {
@@ -1395,6 +1449,11 @@ async fn run_hub(
             }
             _ = ticker.tick() => {
                 state.tick().await;
+            }
+            _ = upnp_renew.tick() => {
+                if let Some(ref lease) = upnp_lease {
+                    let _ = lease.renew(3600).await;
+                }
             }
         }
     }

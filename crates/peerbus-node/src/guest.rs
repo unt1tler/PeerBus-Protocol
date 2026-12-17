@@ -435,6 +435,7 @@ fn spawn_guest_session(
     let assigned_ip = ack.assigned_ip;
     let host_ip = ack.host_ip;
     let subnet_mask = ack.subnet_mask;
+    let initial_dir_batch = ack.dir_batch_id.unwrap_or(0);
 
     let connected = Arc::new(AtomicBool::new(true));
     let snapshot = Arc::new(RwLock::new(GuestSnapshot {
@@ -450,6 +451,7 @@ fn spawn_guest_session(
         assigned_slot,
         assigned_ip,
         subnet_mask,
+        initial_dir_batch,
         session_keys,
         tun,
         connected.clone(),
@@ -671,19 +673,37 @@ impl GuestTransport {
 
 struct DirectoryAssembler {
     batch_id: u64,
+    completed_batch_id: u64,
     total_chunks: u16,
     lobby_info: Option<LobbyInfo>,
     chunks: Vec<Option<Vec<ConnectedPeerInfo>>>,
 }
 
 impl DirectoryAssembler {
-    fn new() -> Self {
+    fn new(initial_batch_id: u64) -> Self {
         Self {
-            batch_id: 0,
+            batch_id: initial_batch_id,
+            completed_batch_id: initial_batch_id,
             total_chunks: 0,
             lobby_info: None,
             chunks: Vec::new(),
         }
+    }
+
+    fn mark_completed(&mut self, batch_id: u64) {
+        if batch_id > self.completed_batch_id {
+            self.completed_batch_id = batch_id;
+        }
+        if batch_id > self.batch_id {
+            self.batch_id = batch_id;
+            self.total_chunks = 0;
+            self.lobby_info = None;
+            self.chunks.clear();
+        }
+    }
+
+    fn completed_batch(&self) -> Option<u64> {
+        (self.completed_batch_id > 0).then_some(self.completed_batch_id)
     }
 
     fn ingest(
@@ -719,6 +739,7 @@ impl DirectoryAssembler {
             }
             merged.sort_by_key(|p| p.peer_slot);
             self.total_chunks = 0;
+            self.completed_batch_id = self.batch_id;
             return Some((self.lobby_info.take(), merged));
         }
         None
@@ -731,6 +752,7 @@ async fn run_guest(
     slot: u16,
     assigned_ip: Ipv4Addr,
     subnet_mask: Ipv4Addr,
+    initial_dir_batch: u64,
     mut keys: SessionKeys,
     mut tun: TunIO,
     connected: Arc<AtomicBool>,
@@ -742,7 +764,7 @@ async fn run_guest(
     let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_host_rx = tokio::time::Instant::now();
-    let mut dir_asm = DirectoryAssembler::new();
+    let mut dir_asm = DirectoryAssembler::new(initial_dir_batch);
 
     loop {
         tokio::select! {
@@ -801,7 +823,10 @@ async fn run_guest(
                     }
                     FrameKind::Ping => {
                         if let Ok(ping) = serde_json::from_slice::<PingPayload>(&plaintext) {
-                            let pong = PongPayload { echoed_ms: ping.sent_at_ms };
+                            let pong = PongPayload {
+                                echoed_ms: ping.sent_at_ms,
+                                acked_directory_gen: dir_asm.completed_batch(),
+                            };
                             if let Ok(bytes) = serde_json::to_vec(&pong) {
                                 let _ = send_guest_encrypted(&mut transport, slot, &mut keys, FrameKind::Pong, &bytes).await;
                             }
@@ -815,6 +840,9 @@ async fn run_guest(
                     }
                     FrameKind::PeerDirectory => {
                         if let Ok(dir) = serde_json::from_slice::<PeerDirectoryPayload>(&plaintext) {
+                            if let Some(batch_id) = dir.batch_id {
+                                dir_asm.mark_completed(batch_id);
+                            }
                             let mut guard = snapshot.write().unwrap();
                             guard.lobby_info = dir.lobby_info;
                             guard.peers = dir.peers;
